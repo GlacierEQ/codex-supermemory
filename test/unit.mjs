@@ -56,6 +56,7 @@ function stripPrivateContent(s) {
 
 describe("container tags", () => {
   const tagsModule = new URL("../dist/services/tags.js", import.meta.url).href;
+  const configModule = new URL("../dist/config.js", import.meta.url).href;
 
   function runGit(args, cwd) {
     const result = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -139,6 +140,41 @@ describe("container tags", () => {
       getProjectTagFor(worktreeDir, homeDir, { SUPERMEMORY_ISOLATE_WORKTREES: "true" }),
       `codex_project_${hash16(worktreeRoot)}`
     );
+  });
+
+  test("exposes the built-in link library tag", () => {
+    const script = `
+      import { getTags } from ${JSON.stringify(tagsModule)};
+      const tags = getTags(process.argv.at(-1));
+      console.log(tags.linkLibrary);
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script, "/tmp"], {
+      env: {
+        ...process.env,
+        HOME: makeTmpDir(),
+        SUPERMEMORY_CODEX_API_KEY: "sm_test",
+      },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, `getTags failed: ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "codex_link_library");
+  });
+
+  test("accepts the built-in link library container tag", () => {
+    const script = `
+      import { validateContainerTag } from ${JSON.stringify(configModule)};
+      console.log(validateContainerTag("codex_link_library") === null ? "ok" : "bad");
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: {
+        ...process.env,
+        HOME: makeTmpDir(),
+        SUPERMEMORY_CODEX_API_KEY: "sm_test",
+      },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, `validateContainerTag failed: ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "ok");
   });
 });
 
@@ -342,7 +378,7 @@ describe("integration: install/uninstall", () => {
     assert.equal(result.status, 0, `install should exit 0: ${result.stderr}`);
 
     const skillsDir = join(codexDir, "skills");
-    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login"]) {
+    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login", "supermemory-link-library"]) {
       const skillMd = join(skillsDir, skillName, "SKILL.md");
       assert.ok(existsSync(skillMd), `${skillName}/SKILL.md should exist`);
       const content = readFileSync(skillMd, "utf-8");
@@ -362,7 +398,7 @@ describe("integration: install/uninstall", () => {
     assert.equal(uninstallResult.status, 0, `uninstall should exit 0: ${uninstallResult.stderr}`);
 
     const skillsDir = join(codexDir, "skills");
-    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login"]) {
+    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login", "supermemory-link-library"]) {
       assert.ok(
         !existsSync(join(skillsDir, skillName)),
         `${skillName} skill dir should be removed`

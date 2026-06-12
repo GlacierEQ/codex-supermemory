@@ -16,10 +16,12 @@ interface CodexSupermemoryConfig {
   similarityThreshold?: number;
   maxMemories?: number;
   maxProfileItems?: number;
+  linkLibraryMaxItems?: number;
   injectProfile?: boolean;
   containerTagPrefix?: string;
   userContainerTag?: string;
   projectContainerTag?: string;
+  linkLibraryContainerTag?: string;
   filterPrompt?: string;
   debug?: boolean;
   signalExtraction?: boolean;
@@ -48,8 +50,10 @@ const DEFAULTS = {
   similarityThreshold: 0.6,
   maxMemories: 5,
   maxProfileItems: 5,
+  linkLibraryMaxItems: 5,
   injectProfile: true,
   containerTagPrefix: "codex",
+  linkLibraryContainerTag: "codex_link_library",
   filterPrompt:
     "You are a stateful coding agent. Remember all the information, including but not limited to user's coding preferences, tech stack, behaviours, workflows, and any other relevant details.",
   debug: false,
@@ -104,10 +108,12 @@ export const CONFIG = {
   similarityThreshold: fileConfig.similarityThreshold ?? DEFAULTS.similarityThreshold,
   maxMemories: fileConfig.maxMemories ?? DEFAULTS.maxMemories,
   maxProfileItems: fileConfig.maxProfileItems ?? DEFAULTS.maxProfileItems,
+  linkLibraryMaxItems: fileConfig.linkLibraryMaxItems ?? DEFAULTS.linkLibraryMaxItems,
   injectProfile: fileConfig.injectProfile ?? DEFAULTS.injectProfile,
   containerTagPrefix: fileConfig.containerTagPrefix ?? DEFAULTS.containerTagPrefix,
   userContainerTag: fileConfig.userContainerTag,
   projectContainerTag: fileConfig.projectContainerTag,
+  linkLibraryContainerTag: fileConfig.linkLibraryContainerTag ?? DEFAULTS.linkLibraryContainerTag,
   filterPrompt: fileConfig.filterPrompt ?? DEFAULTS.filterPrompt,
   debug: fileConfig.debug ?? DEFAULTS.debug,
   signalExtraction: fileConfig.signalExtraction ?? DEFAULTS.signalExtraction,
@@ -123,6 +129,10 @@ export const CONFIG = {
   ),
   customContainerInstructions: fileConfig.customContainerInstructions ?? "",
 };
+
+export function getLinkLibraryTag(): string {
+  return CONFIG.linkLibraryContainerTag;
+}
 
 export function isConfigured(): boolean {
   return !!SUPERMEMORY_API_KEY;
@@ -145,15 +155,20 @@ export function getSignalConfig(): {
 }
 
 export function getContainerCatalog(): string | null {
-  if (!CONFIG.enableCustomContainers || CONFIG.customContainers.length === 0) {
-    return null;
-  }
-
   const lines: string[] = [];
-  lines.push("Custom memory containers are available for organizing memories:");
+  lines.push("Built-in special containers:");
   lines.push("");
-  for (const c of CONFIG.customContainers) {
-    lines.push(`- \`${c.tag}\`: ${c.description}`);
+  lines.push(
+    `- \`${getLinkLibraryTag()}\`: Rotating knowledge base for stable patterns, reusable references, and engineering lessons.`
+  );
+
+  if (CONFIG.enableCustomContainers && CONFIG.customContainers.length > 0) {
+    lines.push("");
+    lines.push("Custom memory containers are available for organizing memories:");
+    lines.push("");
+    for (const c of CONFIG.customContainers) {
+      lines.push(`- \`${c.tag}\`: ${c.description}`);
+    }
   }
 
   if (CONFIG.customContainerInstructions) {
@@ -177,6 +192,10 @@ export function getContainerCatalog(): string | null {
 }
 
 export function validateContainerTag(tag: string): string | null {
+  if (tag === getLinkLibraryTag()) {
+    return null;
+  }
+
   if (!CONFIG.enableCustomContainers || CONFIG.customContainers.length === 0) {
     return "Custom containers are not enabled. Remove --container or set enableCustomContainers in config.";
   }

@@ -102,9 +102,14 @@ export function getProjectName(directory: string): string {
   return getGitRepoName(basePath) || basename(basePath) || "unknown";
 }
 
-export function getTags(directory: string): { user: string; project: string } {
+export function getTags(directory: string): { user: string; project: string; linkLibrary: string } {
   return {
     user: getUserTag(),
     project: getProjectTag(directory),
+    linkLibrary: getLinkLibraryTag(),
   };
+}
+
+export function getLinkLibraryTag(): string {
+  return CONFIG.linkLibraryContainerTag;
 }

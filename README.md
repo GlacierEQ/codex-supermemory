@@ -19,6 +19,8 @@ and the lessons learned across every project — automatically.
   when saving, searching, or forgetting memories.
 - 🏷️ **Project + user scoping** — automatic session memories are stored per-user,
   while explicit project knowledge is tagged per-repo so context never leaks across repos.
+- 🔁 **Rotating link library** — a dedicated knowledge container keeps stable references,
+  reusable patterns, and engineering lessons in rotation.
 - 🔒 **Privacy-aware** — anything wrapped in `<private>...</private>` is redacted
   before being sent to Supermemory.
 - ⚡ **Zero-config install** — one command sets up `~/.codex/config.toml` and
@@ -89,10 +91,12 @@ Drop this file in to override defaults:
 | `similarityThreshold`    | `number`   | `0.6`          | Minimum similarity score for retrieved memories.                                             |
 | `maxMemories`            | `number`   | `5`            | Max memories injected per prompt.                                                            |
 | `maxProfileItems`        | `number`   | `5`            | Max profile items considered.                                                                |
+| `linkLibraryMaxItems`    | `number`   | `5`            | Max link library items injected into startup context.                                        |
 | `injectProfile`          | `boolean`  | `true`         | Whether to fetch and inject the user profile.                                                |
 | `containerTagPrefix`     | `string`   | `"codex"`      | Prefix for auto-generated container tags.                                                    |
 | `userContainerTag`       | `string`   | auto           | Override the user container tag.                                                             |
 | `projectContainerTag`    | `string`   | auto (per-repo) | Override the project container tag.                                                         |
+| `linkLibraryContainerTag`| `string`   | `"codex_link_library"` | Dedicated rotating link-library container.                                          |
 | `filterPrompt`           | `string`   | (sensible)     | Filter prompt used by Supermemory's stateful filter.                                         |
 | `debug`                  | `boolean`  | `false`        | Enable debug logging.                                                                        |
 | `autoSaveEveryTurns`     | `number`   | `3`            | Save memories every N turns (incremental capture).                                           |
@@ -120,6 +124,17 @@ but may miss some context. Disabled by default — all turns are captured.
 npx codex-supermemory install     # set up hooks + config + skills
 npx codex-supermemory uninstall   # remove hooks + config (keeps your memories)
 npx codex-supermemory status      # show current install status
+```
+
+## Link library
+
+The link library is a dedicated rotating container for the references you want the
+agent to keep reusing:
+
+```bash
+node ~/.codex/supermemory/link-library.js search "study-first editing"
+node ~/.codex/supermemory/link-library.js save "Always read the current files before editing."
+node ~/.codex/supermemory/link-library.js forget "Old pattern to remove"
 ```
 
 ## Skills (fallback commands)

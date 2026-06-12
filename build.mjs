@@ -16,15 +16,17 @@ const executableEntries = [
     in: `src/hooks/${n}.ts`,
     out: `dist/hooks/${n}.js`,
   })),
-  ...["search-memory", "save-memory", "forget-memory", "profile-memory", "login"].map((n) => ({
+  ...["search-memory", "save-memory", "forget-memory", "profile-memory", "login", "link-library"].map((n) => ({
     in: `src/skills/${n}.ts`,
     out: `dist/skills/${n}.js`,
   })),
 ];
 
 const libraryEntries = [
+  { in: "src/config.ts", out: "dist/config.js" },
   { in: "src/services/session.ts", out: "dist/services/session.js" },
   { in: "src/services/tags.ts", out: "dist/services/tags.js" },
+  { in: "src/services/context.ts", out: "dist/services/context.js" },
 ];
 
 await Promise.all(
@@ -48,7 +50,7 @@ await Promise.all(
 );
 
 // Copy SKILL.md files to dist
-for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-profile", "supermemory-login"]) {
+for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-profile", "supermemory-login", "supermemory-link-library"]) {
   mkdirSync(`dist/skills/${skillName}`, { recursive: true });
   copyFileSync(
     `src/skills/${skillName}/SKILL.md`,

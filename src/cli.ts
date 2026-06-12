@@ -47,6 +47,7 @@ const SKILLS = [
   { name: "supermemory-forget", script: "forget-memory.js" },
   { name: "supermemory-profile", script: "profile-memory.js" },
   { name: "supermemory-login", script: "login.js" },
+  { name: "supermemory-link-library", script: "link-library.js" },
 ] as const;
 
 const SCRIPT_DIR = getScriptDir();

@@ -134,7 +134,7 @@ record("save-memory.js exists", existsSync(join(supermemoryDir, "save-memory.js"
 record("forget-memory.js exists", existsSync(join(supermemoryDir, "forget-memory.js")));
 
 // SKILL.md files
-for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget"]) {
+for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-link-library"]) {
   const skillMd = join(skillsDir, skillName, "SKILL.md");
   const exists = existsSync(skillMd);
   record(`${skillName}/SKILL.md exists`, exists);
@@ -383,7 +383,7 @@ console.log("  stdout:", uninstallResult.stdout.trim().split("\n").map(l => `   
 
 record("uninstall exits 0", uninstallResult.status === 0);
 record("hooks dir removed", !existsSync(supermemoryDir));
-for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget"]) {
+for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-link-library"]) {
   record(`${skillName} skill dir removed`, !existsSync(join(skillsDir, skillName)));
 }
 

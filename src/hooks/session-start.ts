@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { isConfigured, CONFIG, reloadApiKey } from "../config.js";
 import { SupermemoryClient } from "../services/client.js";
 import { getTags } from "../services/tags.js";
-import { formatCombinedContext } from "../services/context.js";
+import { collectProfileFacts } from "../services/context.js";
 import { log } from "../services/logger.js";
 import { startAuthFlow, AUTH_BASE_URL } from "../services/auth.js";
 import { getSeenFacts, addSeenFacts } from "../services/factCache.js";
@@ -81,23 +81,37 @@ async function main() {
   log("session-start: begin", { sessionId, tags });
 
   try {
-    const profileResult = await client.getProfile(tags.user);
+    const [userProfileResult, libraryProfileResult] = await Promise.all([
+      client.getProfile(tags.user),
+      client.getProfile(tags.linkLibrary),
+    ]);
+
     const seen = getSeenFacts(sessionId);
-    const { text, newFacts } = formatCombinedContext(
-      {
-        success: profileResult.success,
-        profile: profileResult.profile,
-        searchResults: undefined,
-      },
-      0,
-      CONFIG.maxProfileItems,
-      undefined,
+    const sections: string[] = [];
+    const newFacts: string[] = [];
+
+    const userFacts = collectProfileFacts(userProfileResult.profile, CONFIG.maxProfileItems, seen);
+    if (userFacts.text) {
+      sections.push(`[User Profile]\n${userFacts.text}`);
+      newFacts.push(...userFacts.newFacts);
+    }
+
+    const libraryFacts = collectProfileFacts(
+      libraryProfileResult.profile,
+      CONFIG.linkLibraryMaxItems,
       seen,
     );
+    if (libraryFacts.text) {
+      sections.push(
+        `[Knowledge Library]\n${libraryFacts.text}\n` +
+        `\nUse the link library for stable patterns, reusable references, and engineering lessons that should keep rotating through the system.`
+      );
+      newFacts.push(...libraryFacts.newFacts);
+    }
 
-    if (newFacts.length > 0) {
+    if (sections.length > 0) {
       addSeenFacts(sessionId, newFacts);
-      exitWithContext(`[SUPERMEMORY CONTEXT]\n${text}\n[END SUPERMEMORY CONTEXT]`);
+      exitWithContext(`[SUPERMEMORY CONTEXT]\n${sections.join("\n\n")}\n[END SUPERMEMORY CONTEXT]`);
     }
 
     exitWithContext("");

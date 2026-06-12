@@ -30,6 +30,46 @@ function formatProfile(
   return items.map((s, i) => `${i + 1}. ${s}`).join("\n");
 }
 
+export { formatProfile };
+
+export function collectProfileFacts(
+  profile: ProfileShape | string | null | undefined,
+  maxItems: number,
+  seenFacts: Set<string> = new Set(),
+): { text: string | null; newFacts: string[] } {
+  if (!profile) {
+    return { text: null, newFacts: [] };
+  }
+
+  if (typeof profile === "string") {
+    const trimmed = profile.trim();
+    if (!trimmed) {
+      return { text: null, newFacts: [] };
+    }
+    return {
+      text: `1. ${trimmed}`,
+      newFacts: [trimmed],
+    };
+  }
+
+  const items = [
+    ...(profile.static ?? []),
+    ...(profile.dynamic ?? []),
+  ]
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !seenFacts.has(normalizeFact(s)))
+    .slice(0, maxItems);
+
+  if (items.length === 0) {
+    return { text: null, newFacts: [] };
+  }
+
+  return {
+    text: items.map((s, i) => `${i + 1}. ${s}`).join("\n"),
+    newFacts: items,
+  };
+}
+
 export interface FormattedContext {
   text: string;
   newFacts: string[];
