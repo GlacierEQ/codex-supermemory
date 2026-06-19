@@ -92,6 +92,7 @@ export function formatCombinedContext(
   maxProfileItems: number,
   projectSearchResult?: SearchResponse,
   seenFacts: Set<string> = new Set(),
+  janusResult?: SearchResponse,
 ): FormattedContext {
   const parts: string[] = [];
   const newFacts: string[] = [];
@@ -145,17 +146,34 @@ export function formatCombinedContext(
     }
   }
 
-  // Interleave user and project memories so neither source is dropped when
-  // the total exceeds maxMemories. Alternate picks: user, project, user, …
+  const janusMemories: string[] = [];
+  if (janusResult?.success && janusResult.results && janusResult.results.length > 0) {
+    for (const r of janusResult.results) {
+      const text = r.memory ?? r.chunk ?? r.content ?? "";
+      if (!text || seenFacts.has(normalizeFact(text))) continue;
+      const key = dedupKey(r.id, text);
+      if (key && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        janusMemories.push(text);
+      }
+    }
+  }
+
+  // Interleave user, project, and Janus memories so neither source is dropped
+  // Alternate picks: user, project, Janus...
   const allMemories: string[] = [];
   let ui = 0;
   let pi = 0;
-  while (allMemories.length < maxMemories && (ui < userMemories.length || pi < projectMemories.length)) {
+  let ji = 0;
+  while (allMemories.length < maxMemories && (ui < userMemories.length || pi < projectMemories.length || ji < janusMemories.length)) {
     if (ui < userMemories.length) {
       allMemories.push(userMemories[ui++]);
     }
     if (allMemories.length < maxMemories && pi < projectMemories.length) {
       allMemories.push(projectMemories[pi++]);
+    }
+    if (allMemories.length < maxMemories && ji < janusMemories.length) {
+      allMemories.push(janusMemories[ji++]);
     }
   }
 

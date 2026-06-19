@@ -27,6 +27,9 @@ interface CodexSupermemoryConfig {
   signalExtraction?: boolean;
   signalKeywords?: string[];
   signalTurnsBefore?: number;
+  janusGateway?: string;
+  janusEnabled?: boolean;
+  apexIdentity?: string;
   /** @deprecated Use captureEveryNTurns */
   autoSaveEveryTurns?: number;
   autoRecallEveryPrompt?: boolean;
@@ -122,6 +125,9 @@ export const CONFIG = {
   autoSaveEveryTurns: fileConfig.autoSaveEveryTurns ?? DEFAULTS.autoSaveEveryTurns,
   autoRecallEveryPrompt: resolveAutoRecallEveryPrompt(fileConfig),
   captureEveryNTurns: resolveCaptureEveryNTurns(fileConfig),
+  janusGateway: fileConfig.janusGateway ?? "http://localhost:8000",
+  janusEnabled: fileConfig.janusEnabled ?? true,
+  apexIdentity: fileConfig.apexIdentity ?? "Microwave",
   enableCustomContainers: fileConfig.enableCustomContainers ?? false,
   customContainers: (fileConfig.customContainers ?? []).filter(
     (c): c is CustomContainer =>

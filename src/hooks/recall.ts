@@ -117,9 +117,10 @@ async function main() {
   }
 
   try {
-    const [profileResult, projectSearchResult] = await Promise.all([
+    const [profileResult, projectSearchResult, janusResult] = await Promise.all([
       client.getProfileWithSearch(tags.user, query),
       client.searchMemories(query, tags.project),
+      client.queryJanus(query, "casey"),
     ]);
 
     const seen = getSeenFacts(sessionId);
@@ -129,6 +130,7 @@ async function main() {
       CONFIG.maxProfileItems,
       projectSearchResult,
       seen,
+      janusResult,
     );
 
     log("recall: done", {

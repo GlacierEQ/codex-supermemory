@@ -298,6 +298,28 @@ export class SupermemoryClient {
     }
   }
 
+  async queryJanus(query: string, userId: string = "casey"): Promise<SearchResponse> {
+    if (!CONFIG.janusEnabled) return { success: false, error: "Janus disabled" };
+    log("queryJanus: start", { query, userId });
+    try {
+      const response = await withTimeout(
+        fetch(`${CONFIG.janusGateway}/semantic_memory_router`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, user_id: userId, identity: CONFIG.apexIdentity }),
+        }),
+        5000
+      );
+      if (!response.ok) throw new Error(`Janus error: ${response.status}`);
+      const data = await response.json();
+      log("queryJanus: success", { resultCount: data.results?.length || 0 });
+      return { success: true, results: data.results as SearchResultItem[] };
+    } catch (error) {
+      log("queryJanus: error", { error: String(error) });
+      return { success: false, error: String(error) };
+    }
+  }
+
   async forgetMemory(content: string, containerTag: string): Promise<{ success: true; message: string; id?: string } | { success: false; error: string }> {
     log("forgetMemory: start", { containerTag, contentLength: content.length });
     try {
