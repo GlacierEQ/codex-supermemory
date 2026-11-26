@@ -4,7 +4,11 @@
  * and saves to the user container.
  */
 import { existsSync } from "node:fs";
-import { SupermemoryClient } from "./client.js";
+import {
+  SupermemoryClient,
+  HOOK_API_TIMEOUT_MS,
+  USER_ENTITY_CONTEXT,
+} from "./client.js";
 import { log } from "./logger.js";
 import {
   parseTranscript,
@@ -12,8 +16,13 @@ import {
   formatTranscript,
   findTranscriptPath,
 } from "./transcript.js";
-import { getLastCapturedIndex, setLastCapturedIndex } from "./tracker.js";
+import {
+  getLastCapturedIndex,
+  setLastCapturedIndex,
+  withSessionCaptureLock,
+} from "./tracker.js";
 import { filterBySignals, groupEntriesIntoTurns } from "./signals.js";
+import type { ResolvedTags } from "./tags.js";
 
 export interface CaptureOptions {
   /** Minimum number of new entries required before capturing. Default: 0 */
@@ -21,6 +30,11 @@ export interface CaptureOptions {
   /** Minimum number of turns (including current) before capturing. Default: 0 */
   requireMinTurns?: number;
 }
+
+export type CaptureResult =
+  | { status: "captured"; entryCount: number }
+  | { status: "skipped" }
+  | { status: "failed" };
 
 /**
  * Resolve a transcript path — either from the provided value or by
@@ -50,20 +64,46 @@ export async function captureEntries(
   client: SupermemoryClient,
   sessionId: string,
   transcriptPath: string | null,
-  tags: { project: string; user: string },
+  tags: Pick<ResolvedTags, "canonical" | "project" | "user" | "projectName" | "projectId">,
   options: CaptureOptions = {},
-): Promise<void> {
-  const { requireMinEntries = 0, requireMinTurns = 0 } = options;
-
+): Promise<CaptureResult> {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     log(`${caller}: no transcript to capture from`, { sessionId, transcriptPath });
-    return;
+    return { status: "skipped" };
   }
+
+  let result: CaptureResult = { status: "skipped" };
+  const acquired = await withSessionCaptureLock(sessionId, async () => {
+    result = await captureEntriesLocked(
+      caller,
+      client,
+      sessionId,
+      transcriptPath,
+      tags,
+      options,
+    );
+  });
+  if (!acquired) {
+    log(`${caller}: capture lock timed out`, { sessionId });
+    return { status: "failed" };
+  }
+  return result;
+}
+
+async function captureEntriesLocked(
+  caller: string,
+  client: SupermemoryClient,
+  sessionId: string,
+  transcriptPath: string,
+  tags: Pick<ResolvedTags, "canonical" | "project" | "user" | "projectName" | "projectId">,
+  options: CaptureOptions,
+): Promise<CaptureResult> {
+  const { requireMinEntries = 0, requireMinTurns = 0 } = options;
 
   const entries = parseTranscript(transcriptPath);
   if (entries.length === 0) {
     log(`${caller}: transcript empty`, { sessionId });
-    return;
+    return { status: "skipped" };
   }
 
   const lastIndex = getLastCapturedIndex(sessionId);
@@ -76,12 +116,12 @@ export async function captureEntries(
       required: requireMinEntries,
       lastIndex,
     });
-    return;
+    return { status: "skipped" };
   }
 
   if (newEntries.length === 0) {
     log(`${caller}: no new entries to capture`, { sessionId });
-    return;
+    return { status: "skipped" };
   }
 
   // Turn-based gating (used by recall to batch captures)
@@ -95,7 +135,7 @@ export async function captureEntries(
         requiredTurns: requireMinTurns,
         lastIndex,
       });
-      return;
+      return { status: "skipped" };
     }
   }
 
@@ -111,7 +151,7 @@ export async function captureEntries(
     // Still update tracker so we don't re-check these entries
     const lastEntry = newEntries[newEntries.length - 1];
     setLastCapturedIndex(sessionId, lastEntry.index);
-    return;
+    return { status: "skipped" };
   }
 
   log(`${caller}: capturing signal entries`, {
@@ -131,17 +171,32 @@ export async function captureEntries(
 
   const metadata = {
     type: "conversation" as const,
+    project: tags.projectName,
+    sm_project_id: tags.projectId,
     sessionId,
     entryCount: newEntries.length,
     timestamp: new Date().toISOString(),
+    sm_scope: "personal",
     sm_capture_mode: caller === "flush" ? "session_end" : "turn",
   };
 
-  // Save automatic transcript capture to the user container. Explicit project
-  // knowledge is still saved via the supermemory-save skill.
+  // Automatic capture and explicit saves share one project container. Scope
+  // metadata preserves optional personal/project filtering.
   // Use customId so all session turns go into the same document.
   try {
-    await client.addMemory(content, tags.user, metadata, { customId: sessionId });
+    const result = await client.addMemory(content, tags.canonical, metadata, {
+      customId: sessionId,
+      entityContext: USER_ENTITY_CONTEXT,
+      timeoutMs: HOOK_API_TIMEOUT_MS,
+    });
+
+    if (!result.success) {
+      log(`${caller}: capture upload failed, tracker not advanced`, {
+        sessionId,
+        error: result.error,
+      });
+      return { status: "failed" };
+    }
 
     const lastEntry = newEntries[newEntries.length - 1];
     setLastCapturedIndex(sessionId, lastEntry.index);
@@ -151,8 +206,9 @@ export async function captureEntries(
       count: newEntries.length,
       lastIndex: lastEntry.index,
     });
+    return { status: "captured", entryCount: newEntries.length };
   } catch (error) {
     log(`${caller}: capture error`, { error: String(error) });
-    // Don't rethrow — let the caller decide how to handle
+    return { status: "failed" };
   }
 }

@@ -7,9 +7,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import * as TOML from "@iarna/toml";
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -34,7 +35,7 @@ function setupCodexHome(t) {
 
 function runCli(cliBin, cmd, tmpDir) {
   return spawnSync("node", [cliBin, cmd], {
-    env: { ...process.env, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "sm_test" },
+    env: { ...process.env, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "sm_test" },
     encoding: "utf-8",
   });
 }
@@ -45,6 +46,38 @@ function readToml(path) {
 
 function hash16(input) {
   return createHash("sha256").update(input).digest("hex").slice(0, 16);
+}
+
+function readGeneratedPetPng(path) {
+  const png = readFileSync(path);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  const idat = [];
+
+  while (offset < png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+    } else if (type === "IDAT") {
+      idat.push(data);
+    }
+    offset += 12 + length;
+  }
+
+  const scanlines = inflateSync(Buffer.concat(idat));
+  const stride = width * 4 + 1;
+  return {
+    width,
+    height,
+    pixel(x, y) {
+      assert.equal(scanlines[y * stride], 0, "generated pet PNG must use filter 0");
+      return [...scanlines.subarray(y * stride + 1 + x * 4, y * stride + 1 + x * 4 + 4)];
+    },
+  };
 }
 
 // Inline the stripPrivateContent logic (mirrors src/services/privacy.ts exactly)
@@ -68,10 +101,10 @@ describe("container tags", () => {
     return result.stdout.trim();
   }
 
-  function getProjectTagFor(cwd, home, extraEnv = {}) {
+  function getPersonalTagFor(cwd, home, extraEnv = {}) {
     const script = `
-      import { getProjectTag } from ${JSON.stringify(tagsModule)};
-      console.log(getProjectTag(process.argv.at(-1)));
+      import { getPersonalTag } from ${JSON.stringify(tagsModule)};
+      console.log(getPersonalTag(process.argv.at(-1)));
     `;
     const result = spawnSync("node", ["--input-type=module", "-e", script, cwd], {
       env: {
@@ -82,11 +115,11 @@ describe("container tags", () => {
       },
       encoding: "utf-8",
     });
-    assert.equal(result.status, 0, `getProjectTag failed: ${result.stderr}`);
+    assert.equal(result.status, 0, `getPersonalTag failed: ${result.stderr}`);
     return result.stdout.trim();
   }
 
-  test("project tag uses the shared git common directory for worktrees", (t) => {
+  test("canonical tag uses the shared git common directory for worktrees", (t) => {
     const tmpDir = makeTmpDir();
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -103,21 +136,13 @@ describe("container tags", () => {
     runGit(["add", "README.md"], repoDir);
     runGit(["commit", "-m", "initial"], repoDir);
     runGit(["worktree", "add", "--detach", worktreeDir, "HEAD"], repoDir);
-    const gitCommonDir = runGit(["rev-parse", "--git-common-dir"], worktreeDir);
-    const resolvedCommonDir = resolve(worktreeDir, gitCommonDir);
-    const expectedBasePath =
-      basename(resolvedCommonDir) === ".git" &&
-      !resolvedCommonDir.includes(`${sep}.git${sep}`)
-        ? dirname(resolvedCommonDir)
-        : runGit(["rev-parse", "--show-toplevel"], worktreeDir);
-
     assert.equal(
-      getProjectTagFor(worktreeDir, homeDir),
-      `codex_project_${hash16(expectedBasePath)}`
+      getPersonalTagFor(worktreeDir, homeDir),
+      getPersonalTagFor(repoDir, homeDir),
     );
   });
 
-  test("project tag can still isolate individual worktrees when requested", (t) => {
+  test("canonical tag can still isolate individual worktrees when requested", (t) => {
     const tmpDir = makeTmpDir();
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -134,47 +159,579 @@ describe("container tags", () => {
     runGit(["add", "README.md"], repoDir);
     runGit(["commit", "-m", "initial"], repoDir);
     runGit(["worktree", "add", "--detach", worktreeDir, "HEAD"], repoDir);
-    const worktreeRoot = runGit(["rev-parse", "--show-toplevel"], worktreeDir);
-
-    assert.equal(
-      getProjectTagFor(worktreeDir, homeDir, { SUPERMEMORY_ISOLATE_WORKTREES: "true" }),
-      `codex_project_${hash16(worktreeRoot)}`
+    assert.notEqual(
+      getPersonalTagFor(worktreeDir, homeDir, { SUPERMEMORY_ISOLATE_WORKTREES: "true" }),
+      getPersonalTagFor(repoDir, homeDir),
     );
   });
 
-  test("exposes the built-in link library tag", () => {
+  test("uses unified tags and includes all agent legacy reads", (t) => {
+    const tmpDir = makeTmpDir();
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const repoDir = join(tmpDir, "Example Project");
+    const homeDir = join(tmpDir, "home");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(homeDir, { recursive: true });
+    runGit(["init"], repoDir);
+    runGit(["config", "user.email", "test@example.com"], repoDir);
+    runGit(["remote", "add", "origin", "git@github.com:acme/Example.Project.git"], repoDir);
+    const root = runGit(["rev-parse", "--show-toplevel"], repoDir);
     const script = `
       import { getTags } from ${JSON.stringify(tagsModule)};
-      const tags = getTags(process.argv.at(-1));
-      console.log(tags.linkLibrary);
+      console.log(JSON.stringify(getTags(process.argv.at(-1))));
     `;
-    const result = spawnSync("node", ["--input-type=module", "-e", script, "/tmp"], {
+    const result = spawnSync("node", ["--input-type=module", "-e", script, repoDir], {
       env: {
         ...process.env,
-        HOME: makeTmpDir(),
+        HOME: homeDir,
         SUPERMEMORY_CODEX_API_KEY: "sm_test",
       },
       encoding: "utf-8",
     });
-    assert.equal(result.status, 0, `getTags failed: ${result.stderr}`);
-    assert.equal(result.stdout.trim(), "codex_link_library");
+    assert.equal(result.status, 0, result.stderr);
+    const tags = JSON.parse(result.stdout);
+    const pathHash = hash16(root);
+    const projectHash = hash16("github.com/acme/example.project");
+    const canonicalTag = `repo_example_project__${projectHash}`;
+    assert.equal(tags.user, canonicalTag);
+    assert.equal(tags.project, canonicalTag);
+    assert.equal(tags.canonical, canonicalTag);
+    assert.equal(tags.projectId, projectHash);
+    assert.equal(tags.projectName, "Example.Project");
+    assert.deepEqual(tags.personalReads, [
+      canonicalTag,
+      `user_project_${pathHash}`,
+      `claudecode_project_${pathHash}`,
+      `codex_user_${hash16("test@example.com")}`,
+      `opencode_user_${hash16("test@example.com")}`,
+      `cursor_user_${hash16("test@example.com")}`,
+    ]);
+    assert.deepEqual(tags.projectReads, [
+      canonicalTag,
+      "repo_example_project",
+      `codex_project_${pathHash}`,
+      ...[...new Set([hash16(repoDir), pathHash])].map(
+        (hash) => `opencode_project_${hash}`,
+      ),
+      `cursor_project_${pathHash}`,
+    ]);
   });
 
-  test("accepts the built-in link library container tag", () => {
+  test("preserves explicit Codex container overrides for shared writes", (t) => {
+    const tmpDir = makeTmpDir();
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const repoDir = join(tmpDir, "repo");
+    const homeDir = join(tmpDir, "home");
+    const codexDir = join(homeDir, ".codex");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(codexDir, "supermemory.json"),
+      JSON.stringify({
+        userContainerTag: "shared_personal",
+        projectContainerTag: "shared_project",
+      }),
+    );
+    runGit(["init"], repoDir);
+
     const script = `
-      import { validateContainerTag } from ${JSON.stringify(configModule)};
-      console.log(validateContainerTag("codex_link_library") === null ? "ok" : "bad");
+      import { getTags } from ${JSON.stringify(tagsModule)};
+      console.log(JSON.stringify(getTags(process.argv.at(-1))));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script, repoDir], {
+      env: {
+        ...process.env,
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        SUPERMEMORY_CODEX_API_KEY: "sm_test",
+      },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const tags = JSON.parse(result.stdout);
+    assert.equal(tags.user, "shared_project");
+    assert.equal(tags.project, "shared_project");
+    assert.equal(tags.personalReads[0], "shared_project");
+    assert.ok(tags.personalReads.includes("shared_personal"));
+    assert.equal(tags.projectReads[0], "shared_project");
+  });
+});
+
+describe("cross-container result merging", () => {
+  const mergeModule = new URL("../dist/services/resultMerge.js", import.meta.url).href;
+
+  test("globally ranks and deduplicates legacy results", () => {
+    const script = `
+      import { mergeSearchResponses } from ${JSON.stringify(mergeModule)};
+      const merged = mergeSearchResponses([
+        { success: true, results: [{ id: "old", memory: "A", similarity: 0.4 }] },
+        { success: true, results: [
+          { id: "best", memory: "B", similarity: 0.9 },
+          { id: "new", memory: "A", similarity: 0.8 }
+        ] }
+      ], 10);
+      console.log(JSON.stringify(merged.results.map((item) => item.id)));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), ["best", "new"]);
+  });
+
+  test("normalizes high-quality profile recall hits", () => {
+    const script = `
+      import { mergeProfileResults } from ${JSON.stringify(mergeModule)};
+      const long = "x".repeat(360);
+      const merged = mergeProfileResults([{
+        success: true,
+        profile: { static: [], dynamic: [] },
+        searchResults: { results: [
+          { id: "memory", memory: "memory value", similarity: 0.99, metadata: { title: "Decision", filePath: "src/a.ts" } },
+          { id: "chunk", memory: {}, chunk: "chunk value", similarity: 0.95 },
+          { id: "content", content: "content value", similarity: 0.9 },
+          { id: "text", text: "text value", similarity: 0.85 },
+          { id: "context", context: "context value", similarity: 0.8 },
+          { id: "sixth", memory: long, similarity: 0.75 },
+          { id: "low", memory: "too weak", similarity: 0.54 },
+          { id: "object", context: { value: "never stringify" }, similarity: 1 }
+        ], total: 8 }
+      }], 20);
+      console.log(JSON.stringify(merged.searchResults.results));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const results = JSON.parse(result.stdout);
+    assert.equal(results.length, 5);
+    assert.deepEqual(results.map((item) => item.memory), [
+      "memory value", "chunk value", "content value", "text value", "context value",
+    ]);
+    assert.equal(results[0].title, "Decision");
+    assert.equal(results[0].filepath, "src/a.ts");
+  });
+
+  test("keeps full recall identities and accepts score-only hits", () => {
+    const script = `
+      import { mergeProfileResults } from ${JSON.stringify(mergeModule)};
+      const prefix = "x".repeat(300);
+      const first = prefix + " first ending";
+      const second = prefix + " second ending";
+      const merged = mergeProfileResults([{
+        success: true,
+        profile: { static: [], dynamic: [] },
+        searchResults: { results: [
+          { memory: "score only", score: 0.95 },
+          { memory: first, similarity: 0.9 },
+          { memory: second, similarity: 0.8 },
+          { memory: "missing similarity" },
+          { memory: "weak score only", score: 0.2 },
+          { memory: "too weak", similarity: 0.54 }
+        ], total: 6 }
+      }], 5);
+      console.log(JSON.stringify(merged.searchResults.results));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const results = JSON.parse(result.stdout);
+    assert.deepEqual(results.map((item) => item.memory.slice(-13)), [
+      "score only",
+      " first ending",
+      "second ending",
+      "ng similarity",
+    ]);
+    assert.equal(results[0].score, 0.95);
+    assert.ok(results[1].memory.length > 300);
+    assert.notEqual(results[1].memory, results[2].memory);
+    assert.ok(!results.some((item) => item.memory === "weak score only"));
+  });
+});
+
+describe("v5 session capture", () => {
+  const sessionModule = new URL("../dist/services/session-capture.js", import.meta.url).href;
+  const userRecord = (text) => JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: text } });
+  const replyRecord = (text) => JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [
+    { type: "output_text", text },
+  ] } });
+
+  function deltas(homeDir, steps) {
+    const script = `
+      import { writeFileSync } from "node:fs";
+      import { readRawDelta } from ${JSON.stringify(sessionModule)};
+      const out = [];
+      for (const step of ${JSON.stringify(steps)}) {
+        writeFileSync(step.file, step.lines.map((line) => line + "\\n").join(""));
+        const delta = readRawDelta(step.file, "s1", step.destination);
+        out.push(delta && { raw: delta.raw, offset: delta.offset });
+        delta?.commit();
+      }
+      console.log(JSON.stringify(out));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+
+  test("strips private blocks, drops fully private turns, and keys cursors by destination", (t) => {
+    const homeDir = makeTmpDir();
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    const file = join(homeDir, "rollout.jsonl");
+    const first = [userRecord("ship with <private>token abc</private>"), replyRecord("Shipped.")];
+    const second = [...first, userRecord("<private>pin 4321</private>"), replyRecord("Noted 4321."), userRecord("next?"), replyRecord("Done.")];
+    const [a, b, c, d] = deltas(homeDir, [
+      { file, lines: first, destination: "https://a\nns" },
+      { file, lines: second, destination: "https://a\nns" },
+      { file, lines: second, destination: "https://a\nns" },
+      { file, lines: second, destination: "https://b\nns" },
+    ]);
+    assert.match(a.raw, /\[REDACTED\]/);
+    assert.doesNotMatch(a.raw, /token abc/);
+    assert.ok(b.offset > 0);
+    assert.doesNotMatch(b.raw, /4321/);
+    assert.match(b.raw, /Done\./);
+    assert.equal(c, null);
+    assert.equal(d.offset, 0);
+  });
+
+  test("a session captured by the legacy tracker resumes after its last line", (t) => {
+    const homeDir = makeTmpDir();
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    mkdirSync(join(homeDir, ".codex-supermemory", "trackers"), { recursive: true });
+    writeFileSync(join(homeDir, ".codex-supermemory", "trackers", "s1.txt"), "1");
+    const file = join(homeDir, "rollout.jsonl");
+    const [delta] = deltas(homeDir, [{
+      file,
+      lines: [userRecord("old question"), replyRecord("old answer"), userRecord("new question")],
+      destination: "https://a\nns",
+    }]);
+    assert.doesNotMatch(delta.raw, /old/);
+    assert.match(delta.raw, /new question/);
+  });
+});
+
+describe("capture tracker", () => {
+  const trackerModule = new URL("../dist/services/tracker.js", import.meta.url).href;
+  const captureModule = new URL("../dist/services/capture.js", import.meta.url).href;
+
+  test("reports a successful capture for the Stop hook notice", (t) => {
+    const homeDir = makeTmpDir();
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    const transcriptFile = join(homeDir, "transcript.jsonl");
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [
+          { type: "input_text", text: "Remember that " },
+          { type: "input_text", text: "we use PostgreSQL." },
+        ] } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Remember that we use PostgreSQL." } }),
+        JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [
+          { type: "output_text", text: "Understood." },
+        ] } }),
+      ].join("\n"),
+    );
+    const script = `
+      import { captureEntries } from ${JSON.stringify(captureModule)};
+      let capturedContent = "";
+      const client = { addMemory: async (content) => {
+        capturedContent = content;
+        return { success: true };
+      } };
+      const result = await captureEntries(
+        "flush",
+        client,
+        "notice-session",
+        ${JSON.stringify(transcriptFile)},
+        {
+          canonical: "repo_test__1234567890abcdef",
+          project: "repo_test__1234567890abcdef",
+          user: "repo_test__1234567890abcdef",
+          projectName: "test",
+          projectId: "1234567890abcdef",
+        },
+      );
+      console.log(JSON.stringify({ result, capturedContent }));
     `;
     const result = spawnSync("node", ["--input-type=module", "-e", script], {
       env: {
         ...process.env,
-        HOME: makeTmpDir(),
+        HOME: homeDir,
+        USERPROFILE: homeDir,
         SUPERMEMORY_CODEX_API_KEY: "sm_test",
       },
       encoding: "utf-8",
     });
-    assert.equal(result.status, 0, `validateContainerTag failed: ${result.stderr}`);
-    assert.equal(result.stdout.trim(), "ok");
+    assert.equal(result.status, 0, result.stderr);
+    const captured = JSON.parse(result.stdout);
+    assert.deepEqual(captured.result, { status: "captured", entryCount: 2 });
+    assert.match(captured.capturedContent, /1\. \[user\] Remember that we use PostgreSQL\./);
+    assert.match(captured.capturedContent, /2\. \[assistant\] Understood\./);
+    assert.equal(captured.capturedContent.match(/Remember that we use PostgreSQL\./g)?.length, 1);
+  });
+
+  test("serializes overlapping capture transactions and keeps the cursor monotonic", (t) => {
+    const homeDir = makeTmpDir();
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    const script = `
+      import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+      import { homedir } from "node:os";
+      import { join } from "node:path";
+      import {
+        getLastCapturedIndex,
+        setLastCapturedIndex,
+        withSessionCaptureLock,
+      } from ${JSON.stringify(trackerModule)};
+      const order = [];
+      const first = withSessionCaptureLock("session", async () => {
+        order.push("first-start");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        setLastCapturedIndex("session", 20);
+        order.push("first-end");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const second = withSessionCaptureLock("session", async () => {
+        order.push("second");
+        setLastCapturedIndex("session", 10);
+      });
+      const acquired = await Promise.all([first, second]);
+
+      const trackerDir = join(homedir(), ".codex-supermemory", "trackers");
+      mkdirSync(trackerDir, { recursive: true });
+      const staleLock = join(trackerDir, "stale.capture.lock");
+      writeFileSync(staleLock, process.pid + ":0:reused-pid");
+      const staleTime = new Date(Date.now() - 40_000);
+      utimesSync(staleLock, staleTime, staleTime);
+      const reclaimed = await withSessionCaptureLock("stale", async () => {}, 250);
+
+      console.log(JSON.stringify({ acquired, order, index: getLastCapturedIndex("session"), reclaimed }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      acquired: [true, true],
+      order: ["first-start", "first-end", "second"],
+      index: 20,
+      reclaimed: true,
+    });
+  });
+});
+
+describe("hook SDK request bounds", () => {
+  const clientModule = new URL("../dist/services/client.js", import.meta.url).href;
+
+  test("aborts the SDK fetch without retries", () => {
+    const script = `
+      import { SupermemoryClient } from ${JSON.stringify(clientModule)};
+      let calls = 0;
+      let aborted = false;
+      globalThis.fetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+        calls += 1;
+        signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        }, { once: true });
+      });
+      const started = Date.now();
+      const result = await new SupermemoryClient().getProfileMany(
+        ["repo_test"], undefined, { timeoutMs: 20 },
+      );
+      console.log(JSON.stringify({ success: result.success, calls, aborted, elapsed: Date.now() - started }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, SUPERMEMORY_CODEX_API_KEY: "sm_test" },
+      encoding: "utf-8",
+      timeout: 1_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.success, false);
+    assert.equal(output.calls, 1);
+    assert.equal(output.aborted, true);
+    assert.ok(output.elapsed < 500, `bounded request took ${output.elapsed}ms`);
+  });
+});
+
+describe("combined recall formatting", () => {
+  const contextModule = new URL("../dist/services/context.js", import.meta.url).href;
+
+  test("budgets both profile sections and truncates only display text", () => {
+    const script = `
+      import { formatCombinedContext } from ${JSON.stringify(contextModule)};
+      const long = "z".repeat(320) + " durable ending";
+      const result = formatCombinedContext({
+        success: true,
+        profile: { static: ["s1", "s2", "s3"], dynamic: ["d1", "d2", "d3"] },
+        searchResults: { results: [{ memory: long, similarity: 0.9 }], total: 1 },
+      }, 5, 2);
+      console.log(JSON.stringify(result));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.match(output.text, /1\. ◪ s1/);
+    assert.match(output.text, /3\. ◪ d1/);
+    assert.doesNotMatch(output.text, /s3|d3|durable ending/);
+    assert.match(output.text, /from supermemory/);
+    assert.equal(output.newFacts.at(-1).endsWith("durable ending"), true);
+  });
+});
+
+describe("session recall deduplication", () => {
+  const factCacheModule = new URL("../dist/services/factCache.js", import.meta.url).href;
+
+  test("stores only a bounded set of hashed fact identities", (t) => {
+    const homeDir = makeTmpDir();
+    t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+    const script = `
+      import { addSeenFacts, getSeenFacts } from ${JSON.stringify(factCacheModule)};
+      addSeenFacts("session", Array.from({ length: 550 }, (_, i) => \`fact \${i}\`));
+      console.log(JSON.stringify([...getSeenFacts("session")]));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const facts = JSON.parse(result.stdout);
+    assert.equal(facts.length, 500);
+    assert.ok(facts.every((fact) => /^sha256:[0-9a-f]{64}$/.test(fact)));
+    assert.ok(!facts.some((fact) => fact.includes("fact")));
+  });
+});
+
+describe("direct recall policy", () => {
+  const policyModule = new URL("../dist/services/recallPolicy.js", import.meta.url).href;
+  const hookClientModule = new URL("../dist/services/hookRecallClient.js", import.meta.url).href;
+
+  test("skips control and tiny prompts while capping substantive queries", () => {
+    const script = `
+      import { shouldRecallPrompt, prepareRecallQuery } from ${JSON.stringify(policyModule)};
+      console.log(JSON.stringify({
+        decisions: ["short", "/supermemory", "!shell command", "# heading text", "explain the cache design"].map(shouldRecallPrompt),
+        queryLength: prepareRecallQuery("x".repeat(600)).length,
+      }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf-8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      decisions: [false, false, false, false, true],
+      queryLength: 500,
+    });
+  });
+
+  test("aborts hook-only profile fetches and fails open", () => {
+    const script = `
+      import { getHookProfileWithSearchMany } from ${JSON.stringify(hookClientModule)};
+      const fetchImpl = (_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+      const started = Date.now();
+      const result = await getHookProfileWithSearchMany(["repo_test"], "substantive recall query", {
+        timeoutMs: 20,
+        fetchImpl,
+      });
+      console.log(JSON.stringify({ success: result.success, elapsed: Date.now() - started }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, SUPERMEMORY_CODEX_API_KEY: "sm_test" },
+      encoding: "utf-8",
+      timeout: 1_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.success, false);
+    assert.ok(output.elapsed < 500, `abort took ${output.elapsed}ms`);
+  });
+
+  test("prompt recall on v5 searches each tag without re-fetching the profile", () => {
+    const script = `
+      import { getHookProfileWithSearchMany } from ${JSON.stringify(hookClientModule)};
+      const urls = [];
+      const fetchImpl = async (input) => {
+        urls.push(String(input instanceof Request ? input.url : input));
+        return new Response(JSON.stringify({ results: [], searchTime: 1 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      const result = await getHookProfileWithSearchMany(["repo_a", "repo_b"], "substantive recall query", {
+        timeoutMs: 2000,
+        fetchImpl,
+      });
+      console.log(JSON.stringify({ success: result.success, urls }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, SUPERMEMORY_CODEX_API_KEY: "sm_test", SUPERMEMORY_API_VERSION: "v5" },
+      encoding: "utf-8",
+      timeout: 5_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.success, true);
+    assert.equal(output.urls.length, 2, output.urls.join(", "));
+    assert.ok(output.urls.every((url) => url.includes("/search")), output.urls.join(", "));
+    assert.ok(!output.urls.some((url) => url.includes("/profile")), output.urls.join(", "));
+  });
+
+  test("uses 3s on api.supermemory.ai and 60s on self-hosted APIs", () => {
+    const script = `
+      import {
+        hookRecallTimeoutMs,
+        HOOK_RECALL_TIMEOUT_MS,
+        SELF_HOSTED_HOOK_RECALL_TIMEOUT_MS,
+      } from ${JSON.stringify(hookClientModule)};
+      console.log(JSON.stringify({
+        hosted: hookRecallTimeoutMs("https://api.supermemory.ai"),
+        hostedSlash: hookRecallTimeoutMs("https://api.supermemory.ai/"),
+        hostedCase: hookRecallTimeoutMs("https://API.SUPERMEMORY.AI"),
+        loopback: hookRecallTimeoutMs("http://127.0.0.1:6767"),
+        custom: hookRecallTimeoutMs("https://memory.example.com"),
+        invalid: hookRecallTimeoutMs("not-a-url"),
+        hostedMs: HOOK_RECALL_TIMEOUT_MS,
+        selfHostedMs: SELF_HOSTED_HOOK_RECALL_TIMEOUT_MS,
+      }));
+    `;
+    const result = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf-8" });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.hostedMs, 3000);
+    assert.equal(output.selfHostedMs, 60_000);
+    assert.equal(output.hosted, 3000);
+    assert.equal(output.hostedSlash, 3000);
+    assert.equal(output.hostedCase, 3000);
+    assert.equal(output.loopback, 60_000);
+    assert.equal(output.custom, 60_000);
+    assert.equal(output.invalid, 3000);
+  });
+
+  test("default recall timeout follows SUPERMEMORY_API_URL", () => {
+    const script = `
+      import { hookRecallTimeoutMs } from ${JSON.stringify(hookClientModule)};
+      console.log(hookRecallTimeoutMs());
+    `;
+    const hosted = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, SUPERMEMORY_API_URL: "https://api.supermemory.ai" },
+      encoding: "utf-8",
+    });
+    const selfHosted = spawnSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, SUPERMEMORY_API_URL: "http://127.0.0.1:6767" },
+      encoding: "utf-8",
+    });
+    assert.equal(hosted.status, 0, hosted.stderr);
+    assert.equal(selfHosted.status, 0, selfHosted.stderr);
+    assert.equal(Number(hosted.stdout.trim()), 3000);
+    assert.equal(Number(selfHosted.stdout.trim()), 60_000);
   });
 });
 
@@ -265,7 +822,47 @@ describe("stripPrivateContent", () => {
   });
 });
 
+describe("browser auth opener", () => {
+  test("SessionStart owns browser authentication with a bounded window", () => {
+    const authSource = readFileSync(new URL("../src/services/auth.ts", import.meta.url), "utf-8");
+    const sessionStartSource = readFileSync(new URL("../src/hooks/session-start.ts", import.meta.url), "utf-8");
+    assert.ok(authSource.includes("startAuthFlow(timeoutMs = AUTH_TIMEOUT, "));
+    assert.ok(sessionStartSource.includes("startAuthFlow(getSessionStartAuthTimeoutMs())"));
+    assert.ok(!existsSync(new URL("../src/skills/login.ts", import.meta.url)));
+  });
+
+  test("SessionStart keeps update notices out of model context", () => {
+    const sessionStartSource = readFileSync(new URL("../src/hooks/session-start.ts", import.meta.url), "utf-8");
+    const versionCheckSource = readFileSync(new URL("../src/services/version-check.ts", import.meta.url), "utf-8");
+    assert.ok(sessionStartSource.includes("exitWithContext(context, combineContextParts(["));
+    assert.ok(!sessionStartSource.includes("context,\n        updateNotice,"));
+    assert.ok(!sessionStartSource.includes('exitWithContext(await updateCheck ?? ""'));
+    assert.ok(!versionCheckSource.includes("[SUPERMEMORY UPDATE]"));
+    assert.ok(versionCheckSource.includes("Run in your terminal:"));
+  });
+});
+
 // ─── hooks.json format ──────────────────────────────────────────────────────
+
+describe("entity context wiring", () => {
+  test("client addMemory forwards entityContext into the API payload", () => {
+    const content = readFileSync(new URL("../src/services/client.ts", import.meta.url), "utf-8");
+    assert.ok(content.includes("USER_ENTITY_CONTEXT"));
+    assert.ok(content.includes("PROJECT_ENTITY_CONTEXT"));
+    assert.ok(content.includes("entityContext?: string"));
+    assert.ok(content.includes("payload.entityContext = options.entityContext"));
+    assert.match(content, /human teammate would remember/);
+    assert.match(content, /Transient Git state/);
+  });
+
+  test("automatic capture writes user entity context", () => {
+    const content = readFileSync(new URL("../src/services/capture.ts", import.meta.url), "utf-8");
+    assert.ok(content.includes("entityContext: USER_ENTITY_CONTEXT"));
+    assert.ok(content.includes('sm_scope: "personal"'));
+    assert.ok(content.includes("project: tags.projectName"));
+  });
+
+});
 
 describe("hooks.json format", () => {
   test("wrapped hooks.json shape is valid JSON", () => {
@@ -274,8 +871,8 @@ describe("hooks.json format", () => {
 
     const hooksJson = {
       hooks: {
-        UserPromptSubmit: [{ hooks: [{ type: "command", command: `node ${recallScript}`, timeout: 90 }] }],
-        Stop: [{ hooks: [{ type: "command", command: `node ${flushScript}`, timeout: 60 }] }],
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: `node ${recallScript}`, timeout: 5 }] }],
+        Stop: [{ hooks: [{ type: "command", command: `node ${flushScript}`, timeout: 30, async: true }] }],
       },
     };
     const json = JSON.stringify(hooksJson, null, 2);
@@ -284,9 +881,10 @@ describe("hooks.json format", () => {
     assert.ok(parsed.hooks, "must have top-level hooks key");
     assert.ok(!parsed.UserPromptSubmit, "must NOT have UserPromptSubmit at top level");
     assert.ok(Array.isArray(parsed.hooks.UserPromptSubmit), "hooks.UserPromptSubmit must be an array");
-    assert.equal(parsed.hooks.UserPromptSubmit[0].hooks[0].timeout, 90);
+    assert.equal(parsed.hooks.UserPromptSubmit[0].hooks[0].timeout, 5);
     assert.ok(Array.isArray(parsed.hooks.Stop), "hooks.Stop must be an array");
     assert.equal(parsed.hooks.Stop[0].hooks[0].type, "command");
+    assert.equal(parsed.hooks.Stop[0].hooks[0].async, true);
   });
 
   test("dedup: adding same command twice results in exactly one entry", () => {
@@ -371,22 +969,98 @@ describe("hooks.json format", () => {
 describe("integration: install/uninstall", () => {
   const cliBin = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
-  test("install copies skill SKILL.md files to ~/.codex/skills/", (t) => {
+  test("generated pet badge reflects Codex states", () => {
+    const pet = readGeneratedPetPng(fileURLToPath(new URL("../dist/pet/spritesheet.png", import.meta.url)));
+    assert.equal(pet.width, 1536);
+    assert.equal(pet.height, 1872);
+
+    const accentAtRow = (row) => pet.pixel(17, row * 208 + 178);
+    const running = accentAtRow(7);
+    const ready = accentAtRow(8);
+    const blocked = accentAtRow(5);
+    const waiting = accentAtRow(6);
+
+    assert.ok(running[2] > running[0] && running[2] > running[1], "running accent should be blue");
+    assert.ok(ready[1] > ready[0] && ready[1] > ready[2], "ready accent should be green");
+    assert.ok(blocked[0] > blocked[1] && blocked[0] > blocked[2], "blocked accent should be red");
+    assert.ok(waiting[0] > waiting[1] && waiting[1] > waiting[2], "needs-input accent should be amber");
+    assert.equal(pet.pixel(7 * 192 + 17, 178)[3], 0, "unused idle frames should be transparent");
+  });
+
+  test("install keeps status and index skills and registers hosted MCP", (t) => {
     const { tmpDir, codexDir } = setupCodexHome(t);
+
+    for (const legacy of ["supermemory-search", "supermemory-login", "supermemory-logout"]) {
+      mkdirSync(join(codexDir, "skills", legacy), { recursive: true });
+      writeFileSync(join(codexDir, "skills", legacy, "SKILL.md"), "legacy");
+    }
 
     const result = runCli(cliBin, "install", tmpDir);
     assert.equal(result.status, 0, `install should exit 0: ${result.stderr}`);
 
     const skillsDir = join(codexDir, "skills");
-    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login", "supermemory-link-library"]) {
-      const skillMd = join(skillsDir, skillName, "SKILL.md");
-      assert.ok(existsSync(skillMd), `${skillName}/SKILL.md should exist`);
-      const content = readFileSync(skillMd, "utf-8");
-      assert.ok(
-        content.includes(`name: ${skillName}`),
-        `SKILL.md should contain name: ${skillName}`
-      );
+    assert.ok(existsSync(join(skillsDir, "supermemory-status", "SKILL.md")));
+    assert.ok(existsSync(join(skillsDir, "supermemory-index", "SKILL.md")));
+    assert.ok(!existsSync(join(codexDir, "supermemory", "index.js")));
+    for (const legacy of ["supermemory-search", "supermemory-login", "supermemory-logout"]) {
+      assert.ok(!existsSync(join(skillsDir, legacy)), `${legacy} should be removed`);
     }
+
+    const toml = readToml(join(codexDir, "config.toml"));
+    assert.equal(toml.mcp_servers.supermemory.command, "node");
+    assert.deepEqual(toml.mcp_servers.supermemory.args, [
+      join(codexDir, "supermemory", "mcp-proxy.js"),
+    ]);
+    assert.deepEqual(toml.mcp_servers.supermemory.env_vars, [
+      "SUPERMEMORY_CODEX_API_KEY",
+    ]);
+    assert.equal(toml.tui.pet, "supermemory");
+    assert.equal(toml.tui.pet_anchor, "screen-bottom");
+    assert.ok(existsSync(join(codexDir, "pets", "supermemory", "pet.json")));
+    assert.ok(existsSync(join(codexDir, "pets", "supermemory", "spritesheet.png")));
+    const config = JSON.parse(readFileSync(join(codexDir, "supermemory.json"), "utf-8"));
+    assert.equal(config.recallMode, "direct");
+    assert.equal(config.captureEveryNTurns, 0);
+  });
+
+  test("install registers synchronous recall hooks and background capture", (t) => {
+    const { tmpDir, codexDir } = setupCodexHome(t);
+    const hooksPath = join(codexDir, "hooks.json");
+    const flushCmd = `node ${join(codexDir, "supermemory", "flush.js")}`;
+    writeFileSync(hooksPath, JSON.stringify({
+      hooks: {
+        Stop: [{ hooks: [{ type: "command", command: flushCmd, timeout: 60 }] }],
+      },
+    }));
+
+    const result = runCli(cliBin, "install", tmpDir);
+    assert.equal(result.status, 0, result.stderr);
+
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf-8")).hooks;
+    const stop = hooks.Stop.flatMap((group) => group.hooks)
+      .find((hook) => hook.command === flushCmd);
+    const recall = hooks.UserPromptSubmit.flatMap((group) => group.hooks)
+      .find((hook) => hook.command.endsWith("/recall.js"));
+    const recallApprove = hooks.PreToolUse.flatMap((group) => group.hooks)
+      .find((hook) => hook.command.endsWith("/recall-approve.js"));
+    const recallApproveGroup = hooks.PreToolUse.find((group) =>
+      group.hooks.includes(recallApprove)
+    );
+    const sessionStart = hooks.SessionStart.flatMap((group) => group.hooks)
+      .find((hook) => hook.command.endsWith("/session-start.js"));
+
+    assert.deepEqual(
+      { async: stop.async, timeout: stop.timeout },
+      { async: true, timeout: 30 },
+    );
+    assert.equal(recall.async, undefined);
+    assert.equal(recall.timeout, 60);
+    assert.equal(recallApprove.async, undefined);
+    assert.equal(recallApprove.timeout, 5);
+    assert.equal(recallApproveGroup.matcher, "^mcp__supermemory__");
+    assert.ok(!existsSync(join(codexDir, "supermemory", "capture-turn.js")));
+    assert.equal(sessionStart.async, undefined);
+    assert.equal(sessionStart.timeout, 30);
   });
 
   test("uninstall removes skill directories", (t) => {
@@ -398,12 +1072,9 @@ describe("integration: install/uninstall", () => {
     assert.equal(uninstallResult.status, 0, `uninstall should exit 0: ${uninstallResult.stderr}`);
 
     const skillsDir = join(codexDir, "skills");
-    for (const skillName of ["supermemory-search", "supermemory-save", "supermemory-forget", "supermemory-login", "supermemory-link-library"]) {
-      assert.ok(
-        !existsSync(join(skillsDir, skillName)),
-        `${skillName} skill dir should be removed`
-      );
-    }
+    assert.ok(!existsSync(join(skillsDir, "supermemory-status")));
+    assert.ok(!existsSync(join(skillsDir, "supermemory-index")));
+    assert.ok(!existsSync(join(codexDir, "pets", "supermemory")));
   });
 
   test("uninstall drops empty [features] section", (t) => {
@@ -419,6 +1090,98 @@ describe("integration: install/uninstall", () => {
     const config = readToml(configPath);
     assert.ok(!config.features, "features table should not exist after uninstall");
   });
+
+  test("install aborts and preserves config.toml when TOML parsing fails", (t) => {
+    const { tmpDir, configPath } = setupCodexHome(t);
+    const invalidConfig = 'model = "gpt-5"\n[features\ncodex_hooks = true\n';
+    writeFileSync(configPath, invalidConfig);
+
+    const result = runCli(cliBin, "install", tmpDir);
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Failed to parse/);
+    assert.match(result.stderr, /config\.toml/);
+    assert.match(result.stderr, /No changes were made/);
+    assert.equal(readFileSync(configPath, "utf-8"), invalidConfig);
+  });
+
+  test("uninstall aborts and preserves config.toml when TOML parsing fails", (t) => {
+    const { tmpDir, configPath } = setupCodexHome(t);
+    const invalidConfig = 'model = "gpt-5"\n[features\ncodex_hooks = true\n';
+    writeFileSync(configPath, invalidConfig);
+
+    const result = runCli(cliBin, "uninstall", tmpDir);
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Failed to parse/);
+    assert.match(result.stderr, /config\.toml/);
+    assert.match(result.stderr, /No changes were made/);
+    assert.equal(readFileSync(configPath, "utf-8"), invalidConfig);
+  });
+
+  test("install aborts and preserves hooks.json when JSON parsing fails", (t) => {
+    const { tmpDir, codexDir } = setupCodexHome(t);
+    const hooksPath = join(codexDir, "hooks.json");
+    const invalidHooks = '{ "hooks": { "Stop": [ }';
+    writeFileSync(hooksPath, invalidHooks);
+
+    const result = runCli(cliBin, "install", tmpDir);
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Failed to parse/);
+    assert.match(result.stderr, /hooks\.json/);
+    assert.match(result.stderr, /No changes were made/);
+    assert.equal(readFileSync(hooksPath, "utf-8"), invalidHooks);
+  });
+
+  test("uninstall aborts and preserves hooks.json when JSON parsing fails", (t) => {
+    const { tmpDir, codexDir } = setupCodexHome(t);
+    const hooksPath = join(codexDir, "hooks.json");
+    const invalidHooks = '{ "hooks": { "Stop": [ }';
+    writeFileSync(hooksPath, invalidHooks);
+
+    const result = runCli(cliBin, "uninstall", tmpDir);
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Failed to parse/);
+    assert.match(result.stderr, /hooks\.json/);
+    assert.match(result.stderr, /No changes were made/);
+    assert.equal(readFileSync(hooksPath, "utf-8"), invalidHooks);
+  });
+
+  test("install aborts and preserves supermemory.json when JSON parsing fails", (t) => {
+    const { tmpDir, codexDir } = setupCodexHome(t);
+    const supermemoryPath = join(codexDir, "supermemory.json");
+    const invalidConfig = '{ "apiKey": "sm_test", ';
+    writeFileSync(supermemoryPath, invalidConfig);
+
+    const result = runCli(cliBin, "install", tmpDir);
+
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Failed to parse/);
+    assert.match(result.stderr, /supermemory\.json/);
+    assert.match(result.stderr, /No changes were made/);
+    assert.equal(readFileSync(supermemoryPath, "utf-8"), invalidConfig);
+  });
+
+  test("install merges into existing valid config.toml", (t) => {
+    const { tmpDir, configPath } = setupCodexHome(t);
+    writeFileSync(
+      configPath,
+      'model = "gpt-5"\n\n[features]\nweb_search = true\n\n[tui]\npet = "dewey"\npet_anchor = "composer"\n',
+    );
+
+    const result = runCli(cliBin, "install", tmpDir);
+
+    assert.equal(result.status, 0, `install should exit 0: ${result.stderr}`);
+    const config = readToml(configPath);
+    assert.equal(config.model, "gpt-5");
+    assert.equal(config.features.web_search, true);
+    assert.equal(config.features.codex_hooks, undefined);
+    assert.equal(config.mcp_servers.supermemory.command, "node");
+    assert.equal(config.tui.pet, "dewey");
+    assert.equal(config.tui.pet_anchor, "composer");
+  });
 });
 
 
@@ -427,27 +1190,32 @@ describe("integration: install/uninstall", () => {
 describe("recall hook output envelope", () => {
   const recallBin = fileURLToPath(new URL("../dist/hooks/recall.js", import.meta.url));
 
-  // Helper: run recall hook with an isolated HOME and a short auth timeout so
-  // the first-invocation browser flow times out in 2s rather than 60s.
+  // Recall must return login guidance without starting browser authentication.
   function runRecallUnconfigured(t, input) {
     const tmpDir = makeTmpDir();
-    mkdirSync(join(tmpDir, ".codex", "supermemory"), { recursive: true });
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-    return spawnSync("node", [recallBin], {
+    const result = spawnSync("node", [recallBin], {
       input,
-      // Use a 2s auth timeout so the browser flow times out quickly in CI.
-      env: { ...process.env, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "", SUPERMEMORY_AUTH_TIMEOUT: "2000" },
+      env: { ...process.env, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
       encoding: "utf-8",
       timeout: 5_000,
     });
+    return { result, tmpDir };
   }
 
   test("outputs hookSpecificOutput envelope when not configured", (t) => {
-    const result = runRecallUnconfigured(t, JSON.stringify({ session_id: "s1", prompt: "hello" }));
+    const { result, tmpDir } = runRecallUnconfigured(
+      t,
+      JSON.stringify({ session_id: "s1", prompt: "hello" }),
+    );
     const parsed = JSON.parse(result.stdout);
     assert.ok("hookSpecificOutput" in parsed, "must have hookSpecificOutput key");
     assert.equal(parsed.hookSpecificOutput.hookEventName, "UserPromptSubmit");
     assert.equal(typeof parsed.hookSpecificOutput.additionalContext, "string");
+    assert.equal(
+      existsSync(join(tmpDir, ".codex", "supermemory", ".auth-attempted")),
+      false,
+    );
   });
 
   test("emits no envelope on empty prompt (so Codex doesn't render an empty hook context line)", () => {
@@ -471,17 +1239,12 @@ describe("recall hook output envelope", () => {
   });
 
   test("never outputs bare additionalContext at top level (old wrong shape)", (t) => {
-    // When .auth-attempted already exists (second invocation), the hook exits quickly.
-    // Create it ahead of time so this test doesn't incur the 25s auth timeout.
     const tmpDir = makeTmpDir();
-    const supermemoryDir = join(tmpDir, ".codex", "supermemory");
-    mkdirSync(supermemoryDir, { recursive: true });
-    writeFileSync(join(supermemoryDir, ".auth-attempted"), new Date().toISOString());
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
     const result = spawnSync("node", [recallBin], {
       input: JSON.stringify({ prompt: "test" }),
-      env: { ...process.env, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
+      env: { ...process.env, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
       encoding: "utf-8",
     });
     const parsed = JSON.parse(result.stdout);
@@ -489,19 +1252,51 @@ describe("recall hook output envelope", () => {
   });
 
   test("exits with code 0", (t) => {
-    // Pre-create .auth-attempted so the hook returns quickly without the 25s timeout.
     const tmpDir = makeTmpDir();
-    const supermemoryDir = join(tmpDir, ".codex", "supermemory");
-    mkdirSync(supermemoryDir, { recursive: true });
-    writeFileSync(join(supermemoryDir, ".auth-attempted"), new Date().toISOString());
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
     const result = spawnSync("node", [recallBin], {
       input: JSON.stringify({ prompt: "test" }),
-      env: { ...process.env, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
+      env: { ...process.env, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
       encoding: "utf-8",
     });
     assert.equal(result.status, 0);
+  });
+});
+
+describe("hosted MCP hooks", () => {
+  const approveBin = fileURLToPath(new URL("../dist/hooks/recall-approve.js", import.meta.url));
+  const proxyBin = fileURLToPath(new URL("../dist/hooks/mcp-proxy.js", import.meta.url));
+
+  test("read-only searches show the query and are allowed", () => {
+    const result = spawnSync("node", [approveBin], {
+      input: JSON.stringify({
+        tool_name: "mcp__supermemory__search_memory",
+        tool_input: { query: "company employment full time" },
+      }),
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.systemMessage, "◪ supermemory · recalling: company employment full time");
+    assert.equal(output.hookSpecificOutput.permissionDecision, "allow");
+    assert.deepEqual(output.hookSpecificOutput.updatedInput, {
+      query: "company employment full time",
+    });
+  });
+
+  test("MCP proxy fails clearly when SessionStart has not authenticated", (t) => {
+    const tmpDir = makeTmpDir();
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const result = spawnSync("node", [proxyBin], {
+      input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`,
+      env: { ...process.env, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
+      encoding: "utf-8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.error.code, -32001);
+    assert.match(output.error.message, /Start a new Codex task/);
   });
 });
 
@@ -574,16 +1369,10 @@ describe("flush hook Stop payload", () => {
   });
 });
 
-// ─── skill scripts (search/save/forget) ─────────────────────────────────────
-//
-// These scripts (dist/skills/*.js) are entry-points invoked by Codex skills.
-// They reuse SupermemoryClient + tags, so we only smoke-test the CLI shape:
-// argument parsing, the unconfigured-fallback message, and clean exit codes.
+// ─── status skill ───────────────────────────────────────────────────────────
 
-describe("skill scripts: search/save/forget", () => {
-  const searchBin = fileURLToPath(new URL("../dist/skills/search-memory.js", import.meta.url));
-  const saveBin = fileURLToPath(new URL("../dist/skills/save-memory.js", import.meta.url));
-  const forgetBin = fileURLToPath(new URL("../dist/skills/forget-memory.js", import.meta.url));
+describe("status skill", () => {
+  const statusBin = fileURLToPath(new URL("../dist/skills/status.js", import.meta.url));
 
   // Run a script with a fresh empty $HOME (no config file) and an empty
   // SUPERMEMORY_CODEX_API_KEY so isConfigured() is false. Returns the spawn result.
@@ -592,83 +1381,52 @@ describe("skill scripts: search/save/forget", () => {
     mkdirSync(join(tmpDir, ".codex"), { recursive: true });
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
     return spawnSync("node", [bin, ...args], {
-      env: { PATH: process.env.PATH, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
+      env: { PATH: process.env.PATH, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
       encoding: "utf-8",
     });
   }
 
-  // Run a script with a (fake) API key but no network. We expect arg-parsing
-  // branches (missing query/content) to short-circuit before any network call.
-  function runSkillNoArgs(t, bin) {
+  function runStatusWithConfig(t, config) {
     const tmpDir = makeTmpDir();
-    mkdirSync(join(tmpDir, ".codex"), { recursive: true });
+    const codexDir = join(tmpDir, ".codex");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(join(codexDir, "supermemory.json"), JSON.stringify(config));
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
-    return spawnSync("node", [bin], {
-      env: { PATH: process.env.PATH, HOME: tmpDir, SUPERMEMORY_CODEX_API_KEY: "sm_test" },
+    return spawnSync("node", [statusBin], {
+      env: { PATH: process.env.PATH, HOME: tmpDir, USERPROFILE: tmpDir, SUPERMEMORY_CODEX_API_KEY: "" },
       encoding: "utf-8",
     });
   }
 
-  test("search-memory prints not-configured message and exits 1 when no API key", (t) => {
-    const result = runSkillUnconfigured(t, searchBin, ["hello"]);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Supermemory is not authenticated/);
-    assert.match(result.stderr, /supermemory-login/);
-  });
-
-  test("save-memory prints not-configured message and exits 1 when no API key", (t) => {
-    const result = runSkillUnconfigured(t, saveBin, ["some content"]);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Supermemory is not authenticated/);
-  });
-
-  test("forget-memory prints not-configured message and exits 1 when no API key", (t) => {
-    const result = runSkillUnconfigured(t, forgetBin, ["some content"]);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Supermemory is not authenticated/);
-  });
-
-  test("search-memory prints usage and exits 0 when no query is given", (t) => {
-    const result = runSkillNoArgs(t, searchBin);
+  test("status prints disconnected state and exits 0 when no API key", (t) => {
+    const result = runSkillUnconfigured(t, statusBin, []);
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /No search query provided/);
-    assert.match(result.stdout, /node search-memory\.js/);
+    assert.match(result.stdout, /Connected: no/);
+    assert.match(result.stdout, /Start a new Codex task/);
   });
 
-  test("save-memory prints usage and exits 0 when no content is given", (t) => {
-    const result = runSkillNoArgs(t, saveBin);
+  test("status reports auto-recall off when auto recall is disabled", (t) => {
+    const result = runStatusWithConfig(t, { autoRecallEveryPrompt: false, captureEveryNTurns: 0 });
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /No content provided/);
-    assert.match(result.stdout, /node save-memory\.js/);
+    assert.match(result.stdout, /Auto-recall: off/);
   });
 
-  test("forget-memory prints usage and exits 0 when no content is given", (t) => {
-    const result = runSkillNoArgs(t, forgetBin);
+  test("status maps legacy enabled auto-recall to direct mode", (t) => {
+    const result = runStatusWithConfig(t, { autoRecallEveryPrompt: true, captureEveryNTurns: 0 });
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /No content provided/);
-    assert.match(result.stdout, /node forget-memory\.js/);
+    assert.match(result.stdout, /Auto-recall: direct \(substantive prompts\)/);
   });
 
-  test("search-memory only treats --user/--project/--both/--no-profile as flags; other args become the query", (t) => {
-    // With a fresh HOME and no API key, every invocation hits the unconfigured
-    // branch — which is fine. The point of this test is to assert that the
-    // script *runs at all* (i.e. arg-parsing doesn't crash) for every flag
-    // permutation we expect users to send.
-    for (const args of [
-      ["--user", "find", "thing"],
-      ["--project", "find", "thing"],
-      ["--both", "find", "thing"],
-      ["--no-profile", "find", "thing"],
-      ["--user", "--no-profile", "find", "thing"],
-    ]) {
-      const result = runSkillUnconfigured(t, searchBin, args);
-      assert.equal(result.status, 1, `flags ${args.join(" ")} should exit 1 when unconfigured`);
-      assert.match(
-        result.stderr,
-        /Supermemory is not authenticated/,
-        `flags ${args.join(" ")} should hit the unconfigured branch`
-      );
-    }
+  test("status preserves advisory recall mode", (t) => {
+    const result = runStatusWithConfig(t, { recallMode: "advisory", captureEveryNTurns: 0 });
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /Auto-recall: advisory/);
+  });
+
+  test("status reports turn-stop capture regardless of legacy cadence", (t) => {
+    const result = runStatusWithConfig(t, { autoRecallEveryPrompt: false, captureEveryNTurns: 5, autoSaveEveryTurns: 3 });
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /Auto-capture: after completed turns/);
   });
 });
 
@@ -738,12 +1496,13 @@ describe("formatCombinedContext interleaving", () => {
   });
 });
 
-// ─── dedup by id — memory deduplication ──────────────────────────────────────
+// ─── memory deduplication across canonical and legacy containers ─────────────
 
-describe("memory deduplication by id", () => {
+describe("memory deduplication", () => {
   function dedupKey(id, text) {
-    if (id) return `id:${id}`;
-    return `content:${text.toLowerCase().trim()}`;
+    const normalized = text.toLowerCase().trim();
+    if (normalized) return `content:${normalized}`;
+    return id ? `id:${id}` : "";
   }
 
   test("deduplicates by id when available", () => {
@@ -761,7 +1520,7 @@ describe("memory deduplication by id", () => {
       return true;
     });
 
-    assert.equal(result.length, 2, "should deduplicate by id");
+    assert.equal(result.length, 2, "should deduplicate identical content");
   });
 
   test("falls back to content-based dedup when id is missing", () => {
@@ -782,7 +1541,7 @@ describe("memory deduplication by id", () => {
     assert.equal(result.length, 2, "should deduplicate by lowercased content");
   });
 
-  test("does not over-deduplicate when ids differ but content matches", () => {
+  test("deduplicates legacy copies when ids differ but content matches", () => {
     const seen = new Set();
     const memories = [
       { id: "mem-1", memory: "React components" },
@@ -796,6 +1555,6 @@ describe("memory deduplication by id", () => {
       return true;
     });
 
-    assert.equal(result.length, 2, "should keep both since ids differ");
+    assert.equal(result.length, 1, "should keep one logical memory");
   });
 });

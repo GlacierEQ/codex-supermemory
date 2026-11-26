@@ -1,18 +1,21 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { loadCredentials } from "./services/auth.js";
+import { loadCredentialData, loadCredentials, getAccessToken, getOAuthConfig, hasOAuthCredentials, authRequired } from "./services/auth.js";
+
+export { PLUGIN_VERSION } from "./version.js";
 
 export const CONFIG_FILE = join(homedir(), ".codex", "supermemory.json");
-export const PLUGIN_VERSION = "1.0.7";
+export const DEFAULT_BASE_URL = "https://api.supermemory.ai";
 
-export interface CustomContainer {
-  tag: string;
-  description: string;
-}
+export type RecallMode = "direct" | "off" | "advisory";
+export const DEFAULT_RECALL_DIRECTIVE =
+  "Relevant prior context may exist in Supermemory. Search memory before answering when the request depends on previous decisions, preferences, or project history.";
 
 interface CodexSupermemoryConfig {
   apiKey?: string;
+  baseUrl?: string;
+  apiVersion?: "v5" | "legacy";
   similarityThreshold?: number;
   maxMemories?: number;
   maxProfileItems?: number;
@@ -21,8 +24,6 @@ interface CodexSupermemoryConfig {
   containerTagPrefix?: string;
   userContainerTag?: string;
   projectContainerTag?: string;
-  linkLibraryContainerTag?: string;
-  filterPrompt?: string;
   debug?: boolean;
   signalExtraction?: boolean;
   signalKeywords?: string[];
@@ -33,10 +34,9 @@ interface CodexSupermemoryConfig {
   /** @deprecated Use captureEveryNTurns */
   autoSaveEveryTurns?: number;
   autoRecallEveryPrompt?: boolean;
+  recallMode?: RecallMode;
+  recallDirective?: string;
   captureEveryNTurns?: number;
-  enableCustomContainers?: boolean;
-  customContainers?: CustomContainer[];
-  customContainerInstructions?: string;
 }
 
 const DEFAULT_SIGNAL_KEYWORDS = [
@@ -56,15 +56,13 @@ const DEFAULTS = {
   linkLibraryMaxItems: 5,
   injectProfile: true,
   containerTagPrefix: "codex",
-  linkLibraryContainerTag: "codex_link_library",
-  filterPrompt:
-    "You are a stateful coding agent. Remember all the information, including but not limited to user's coding preferences, tech stack, behaviours, workflows, and any other relevant details.",
   debug: false,
   signalExtraction: false,
   signalKeywords: DEFAULT_SIGNAL_KEYWORDS,
   signalTurnsBefore: 3,
   autoSaveEveryTurns: 3,
   autoRecallEveryPrompt: false,
+  recallMode: "direct" as RecallMode,
   captureEveryNTurns: 0,
 };
 
@@ -74,10 +72,36 @@ function loadRawConfig(): { config: CodexSupermemoryConfig; existed: boolean } {
       const content = readFileSync(CONFIG_FILE, "utf-8");
       return { config: JSON.parse(content) as CodexSupermemoryConfig, existed: true };
     } catch {
+      // Soft-fail for runtime reads (hooks/skills); writers must use loadRawConfigForWrite.
       return { config: {}, existed: true };
     }
   }
   return { config: {}, existed: false };
+}
+
+/** Parse supermemory.json for write paths — never treat invalid JSON as empty. */
+function loadRawConfigForWrite(): { config: CodexSupermemoryConfig; existed: boolean } {
+  if (!existsSync(CONFIG_FILE)) {
+    return { config: {}, existed: false };
+  }
+
+  try {
+    const content = readFileSync(CONFIG_FILE, "utf-8");
+    return { config: JSON.parse(content) as CodexSupermemoryConfig, existed: true };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      [
+        `Failed to parse ${CONFIG_FILE}.`,
+        "",
+        "The existing configuration contains invalid JSON.",
+        detail,
+        "",
+        "No changes were made.",
+        "Please fix the syntax error and rerun the command.",
+      ].join("\n"),
+    );
+  }
 }
 
 const { config: fileConfig, existed: configExisted } = loadRawConfig();
@@ -89,10 +113,14 @@ function resolveCaptureEveryNTurns(config: CodexSupermemoryConfig): number {
   return DEFAULTS.captureEveryNTurns;
 }
 
-function resolveAutoRecallEveryPrompt(config: CodexSupermemoryConfig): boolean {
-  if (config.autoRecallEveryPrompt !== undefined) return config.autoRecallEveryPrompt;
-  if (configExisted) return true;
-  return DEFAULTS.autoRecallEveryPrompt;
+function resolveRecallMode(config: CodexSupermemoryConfig): RecallMode {
+  if (["direct", "off", "advisory"].includes(config.recallMode ?? "")) {
+    return config.recallMode as RecallMode;
+  }
+  if (config.autoRecallEveryPrompt !== undefined) {
+    return config.autoRecallEveryPrompt ? "direct" : "off";
+  }
+  return DEFAULTS.recallMode;
 }
 
 function getApiKey(): string | undefined {
@@ -107,6 +135,8 @@ export function reloadApiKey(): void {
   SUPERMEMORY_API_KEY = getApiKey();
 }
 
+const recallMode = resolveRecallMode(fileConfig);
+
 export const CONFIG = {
   similarityThreshold: fileConfig.similarityThreshold ?? DEFAULTS.similarityThreshold,
   maxMemories: fileConfig.maxMemories ?? DEFAULTS.maxMemories,
@@ -116,24 +146,19 @@ export const CONFIG = {
   containerTagPrefix: fileConfig.containerTagPrefix ?? DEFAULTS.containerTagPrefix,
   userContainerTag: fileConfig.userContainerTag,
   projectContainerTag: fileConfig.projectContainerTag,
-  linkLibraryContainerTag: fileConfig.linkLibraryContainerTag ?? DEFAULTS.linkLibraryContainerTag,
-  filterPrompt: fileConfig.filterPrompt ?? DEFAULTS.filterPrompt,
   debug: fileConfig.debug ?? DEFAULTS.debug,
   signalExtraction: fileConfig.signalExtraction ?? DEFAULTS.signalExtraction,
   signalKeywords: fileConfig.signalKeywords ?? DEFAULTS.signalKeywords,
   signalTurnsBefore: fileConfig.signalTurnsBefore ?? DEFAULTS.signalTurnsBefore,
   autoSaveEveryTurns: fileConfig.autoSaveEveryTurns ?? DEFAULTS.autoSaveEveryTurns,
-  autoRecallEveryPrompt: resolveAutoRecallEveryPrompt(fileConfig),
+  recallMode,
+  recallDirective:
+    typeof fileConfig.recallDirective === "string" && fileConfig.recallDirective.trim()
+      ? fileConfig.recallDirective.trim()
+      : DEFAULT_RECALL_DIRECTIVE,
+  /** @deprecated Prefer recallMode. */
+  autoRecallEveryPrompt: recallMode === "direct",
   captureEveryNTurns: resolveCaptureEveryNTurns(fileConfig),
-  janusGateway: fileConfig.janusGateway ?? "http://localhost:8000",
-  janusEnabled: fileConfig.janusEnabled ?? true,
-  apexIdentity: fileConfig.apexIdentity ?? "Microwave",
-  enableCustomContainers: fileConfig.enableCustomContainers ?? false,
-  customContainers: (fileConfig.customContainers ?? []).filter(
-    (c): c is CustomContainer =>
-      !!c && typeof c.tag === "string" && typeof c.description === "string",
-  ),
-  customContainerInstructions: fileConfig.customContainerInstructions ?? "",
 };
 
 export function getLinkLibraryTag(): string {
@@ -141,11 +166,103 @@ export function getLinkLibraryTag(): string {
 }
 
 export function isConfigured(): boolean {
-  return !!SUPERMEMORY_API_KEY;
+  if (getApiKey()) return true;
+  try {
+    return hasOAuthCredentials(getOAuthConfig(getBaseUrl(), getMcpUrl()));
+  } catch {
+    return false;
+  }
 }
 
 export function getApiKeyValue(): string | undefined {
-  return SUPERMEMORY_API_KEY;
+  return getApiKey();
+}
+
+export async function getAuthToken(timeoutMs?: number, apiBaseUrl?: string): Promise<string> {
+  const apiKey = getApiKey();
+  if (apiKey) return apiKey;
+  if (loadCredentialData()?.type !== "oauth") throw authRequired();
+  return getAccessToken(getOAuthConfig(apiBaseUrl ?? getBaseUrl(), getMcpUrl()), timeoutMs);
+}
+
+// The legacy SDK only accepts a static API key. Resolve the bearer at send time
+// so cached SDK clients and retries observe rotated tokens and logout.
+export const authenticatedFetch: typeof fetch = async (input, init) => {
+  const target = new URL(input instanceof Request ? input.url : input.toString());
+  const base = new URL(getBaseUrl());
+  const basePath = base.pathname.replace(/\/+$/, "");
+  if (target.origin !== base.origin || !target.pathname.startsWith(`${basePath}/`)) {
+    throw authRequired();
+  }
+  const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  signal?.throwIfAborted();
+  const token = await getAuthToken(undefined, base.toString());
+  signal?.throwIfAborted();
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  headers.set("Authorization", `Bearer ${token}`);
+  return fetch(input, { ...init, headers });
+};
+
+function normalizeBaseUrl(baseUrl: unknown): string | null {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) return null;
+
+  const trimmed = baseUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+export function getBaseUrl(): string {
+  const configured =
+    process.env.SUPERMEMORY_API_URL ||
+    process.env.SUPERMEMORY_BASE_URL ||
+    fileConfig.baseUrl ||
+    loadCredentialData()?.apiBaseUrl ||
+    DEFAULT_BASE_URL;
+  const normalized = normalizeBaseUrl(configured);
+  if (!normalized) {
+    throw new Error("Invalid baseUrl: expected an absolute http(s) URL");
+  }
+  return normalized;
+}
+
+export function getMcpUrl(): string {
+  if (process.env.SUPERMEMORY_MCP_URL) {
+    const configured = normalizeBaseUrl(process.env.SUPERMEMORY_MCP_URL);
+    if (!configured) throw new Error("Invalid SUPERMEMORY_MCP_URL");
+    return configured;
+  }
+  const api = new URL(getBaseUrl());
+  if (api.hostname.startsWith("api.")) {
+    api.hostname = api.hostname.replace(/^api\./, "mcp.");
+    api.pathname = "/mcp";
+    api.search = "";
+    api.hash = "";
+    return api.toString();
+  }
+  throw new Error("Set SUPERMEMORY_MCP_URL for OAuth or MCP on a custom Supermemory backend.");
+}
+
+export function getApiVersion(): "v5" | "legacy" {
+  const configured = process.env.SUPERMEMORY_API_VERSION ?? fileConfig.apiVersion;
+  if (configured !== undefined) {
+    if (configured === "v5" || configured === "legacy") return configured;
+    throw new Error('Invalid apiVersion: expected "v5" or "legacy"');
+  }
+  const url = new URL(getBaseUrl());
+  return url.origin === DEFAULT_BASE_URL && url.pathname === "/" &&
+    !url.username && !url.password && !url.search && !url.hash
+    ? "v5"
+    : "legacy";
+}
+
+// Backwards-compatible alias for the credential-based accessor introduced on main.
+export function getApiBaseUrl(): string {
+  return getBaseUrl();
 }
 
 export function getSignalConfig(): {
@@ -160,87 +277,27 @@ export function getSignalConfig(): {
   };
 }
 
-export function getContainerCatalog(): string | null {
-  const lines: string[] = [];
-  lines.push("Built-in special containers:");
-  lines.push("");
-  lines.push(
-    `- \`${getLinkLibraryTag()}\`: Rotating knowledge base for stable patterns, reusable references, and engineering lessons.`
-  );
-
-  if (CONFIG.enableCustomContainers && CONFIG.customContainers.length > 0) {
-    lines.push("");
-    lines.push("Custom memory containers are available for organizing memories:");
-    lines.push("");
-    for (const c of CONFIG.customContainers) {
-      lines.push(`- \`${c.tag}\`: ${c.description}`);
-    }
-  }
-
-  if (CONFIG.customContainerInstructions) {
-    lines.push("");
-    lines.push(CONFIG.customContainerInstructions);
-  }
-
-  lines.push("");
-  lines.push(
-    "When saving memories with /supermemory-save, use --container <tag> to route to a specific container.",
-  );
-  lines.push(
-    "When searching with /supermemory-search, use --container <tag> to search a specific container.",
-  );
-  lines.push(
-    "When forgetting with /supermemory-forget, use --container <tag> to target a specific container.",
-  );
-  lines.push("If no container is specified, memories go to the default project/user containers.");
-
-  return lines.join("\n");
-}
-
-export function validateContainerTag(tag: string): string | null {
-  if (tag === getLinkLibraryTag()) {
-    return null;
-  }
-
-  if (!CONFIG.enableCustomContainers || CONFIG.customContainers.length === 0) {
-    return "Custom containers are not enabled. Remove --container or set enableCustomContainers in config.";
-  }
-
-  const validTags = CONFIG.customContainers.map((c) => c.tag);
-  if (validTags.includes(tag)) {
-    return null;
-  }
-
-  const validList = validTags.map((t) => `'${t}'`).join(", ");
-  return `Unknown container tag '${tag}'. Valid containers: ${validList}`;
-}
-
 /** Persist explicit recall/capture defaults for fresh installs or legacy upgrades. */
-export function writeInstallDefaults(isExistingInstall: boolean): void {
-  const current = loadRawConfig().config;
+export function writeInstallDefaults(_isExistingInstall: boolean): void {
+  const current = loadRawConfigForWrite().config;
   const next: CodexSupermemoryConfig = { ...current };
 
-  if (isExistingInstall) {
-    if (next.autoRecallEveryPrompt === undefined) {
-      next.autoRecallEveryPrompt = true;
-    }
-    if (next.captureEveryNTurns === undefined) {
-      next.captureEveryNTurns = next.autoSaveEveryTurns ?? 3;
-    }
-  } else {
-    next.autoRecallEveryPrompt = false;
-    next.captureEveryNTurns = 0;
+  if (next.recallMode === undefined) {
+    next.recallMode = next.autoRecallEveryPrompt === false ? "off" : "direct";
   }
+
+  // Per-prompt capture was retired. Stop captures every completed turn.
+  next.captureEveryNTurns = 0;
 
   writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2));
 }
 
 export function getRecallModeSummary(): string {
-  if (CONFIG.autoRecallEveryPrompt) {
-    return "legacy: recall on every prompt";
+  if (CONFIG.recallMode === "direct") {
+    return "direct: relevant recall on substantive prompts";
   }
-  if (CONFIG.captureEveryNTurns > 0) {
-    return `unified: session-start profile + capture every ${CONFIG.captureEveryNTurns} turns + session-end flush`;
+  if (CONFIG.recallMode === "advisory") {
+    return "advisory: prompt the agent to search memory when needed";
   }
-  return "unified: session-start profile + session-end flush only";
+  return "session-start profile + turn-stop capture";
 }

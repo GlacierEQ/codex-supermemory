@@ -1,17 +1,14 @@
-import { readFileSync, existsSync, writeFileSync, unlinkSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { homedir } from "node:os";
-import { isConfigured, CONFIG, reloadApiKey, getContainerCatalog } from "../config.js";
-import { SupermemoryClient } from "../services/client.js";
+import { exitHook, isHookExit } from "../services/auth.js";
+import { readFileSync } from "node:fs";
+import { isConfigured, CONFIG } from "../config.js";
 import { getTags } from "../services/tags.js";
-import { formatCombinedContext } from "../services/context.js";
 import { log } from "../services/logger.js";
-import { startAuthFlow, AUTH_BASE_URL } from "../services/auth.js";
-import { captureEntries, resolveTranscriptPath } from "../services/capture.js";
-import { getSeenFacts, addSeenFacts } from "../services/factCache.js";
+import { getSeenFacts, addSeenFacts, factKey } from "../services/factCache.js";
 import { getSessionId } from "../services/session.js";
+import { getHookProfileWithSearchMany } from "../services/hookRecallClient.js";
+import { prepareRecallQuery, shouldRecallPrompt } from "../services/recallPolicy.js";
 
-const AUTH_ATTEMPTED_FILE = join(homedir(), ".codex", "supermemory", ".auth-attempted");
+const MAX_RESULT_CHARS = 300;
 
 interface CodexHookPayload {
   session_id?: string;
@@ -22,18 +19,46 @@ interface CodexHookPayload {
   [key: string]: unknown;
 }
 
-function exitWithContext(additionalContext: string): never {
-  if (additionalContext) {
+function exitWithContext(additionalContext: string, systemMessage?: string): never {
+  if (additionalContext || systemMessage) {
     process.stdout.write(
       JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: "UserPromptSubmit",
-          additionalContext,
-        },
+        ...(systemMessage ? { systemMessage } : {}),
+        ...(additionalContext
+          ? {
+              hookSpecificOutput: {
+                hookEventName: "UserPromptSubmit",
+                additionalContext,
+              },
+            }
+          : {}),
       })
     );
   }
-  process.exit(0);
+  exitHook(0);
+}
+
+interface RecallItem {
+  memory: string;
+  title?: string;
+  filepath?: string;
+}
+
+function formatRecall(items: RecallItem[], containerTag: string): string {
+  const lines = items.map((item) => {
+    const text = item.memory.replace(/\s+/g, " ").slice(0, MAX_RESULT_CHARS);
+    const title = item.title?.trim();
+    const prefix = title && !text.startsWith(title) ? `${title} — ` : "";
+    const filepath = item.filepath ? ` (${item.filepath})` : "";
+    return `- ◪ ${prefix}${text}${filepath}`;
+  });
+
+  return `<supermemory-recall>
+◪ Recalled from supermemory for this prompt (relevance-ranked):
+${lines.join("\n")}
+
+When one of these shapes your answer, credit it naturally with the ◪ prefix (e.g. "◪ earlier you decided X"); if you name the source, say "from supermemory" — never "from memory". For deeper history, call the supermemory search_memory tool (containerTag: "${containerTag}").
+</supermemory-recall>`;
 }
 
 async function main() {
@@ -41,42 +66,16 @@ async function main() {
   try {
     rawInput = readFileSync(0, "utf-8");
   } catch {
-    process.exit(0);
+    exitHook(0);
   }
 
   if (!isConfigured()) {
-    const alreadyAttempted = existsSync(AUTH_ATTEMPTED_FILE);
-
-    if (!alreadyAttempted) {
-      try {
-        mkdirSync(dirname(AUTH_ATTEMPTED_FILE), { recursive: true });
-        writeFileSync(AUTH_ATTEMPTED_FILE, new Date().toISOString());
-      } catch {}
-
-      try {
-        log("recall: no API key, starting browser auth flow");
-        await startAuthFlow();
-        reloadApiKey();
-        try { unlinkSync(AUTH_ATTEMPTED_FILE); } catch {}
-        log("recall: auth flow completed");
-      } catch (authErr) {
-        const isTimeout =
-          authErr instanceof Error && authErr.message === "AUTH_TIMEOUT";
-        exitWithContext(
-          "[SUPERMEMORY] Memory is installed but NOT active — missing API key.\n" +
-          (isTimeout
-            ? "Authentication timed out. Please complete login in the browser.\n"
-            : "Authentication failed.\n") +
-          `If the browser did not open, visit: ${AUTH_BASE_URL}\n` +
-          "Run /supermemory-login to try again, or set SUPERMEMORY_CODEX_API_KEY manually."
-        );
-      }
-    } else {
-      exitWithContext(
-        "[SUPERMEMORY] Memory is installed but NOT active — missing API key.\n" +
-        "Run /supermemory-login to authenticate, or set SUPERMEMORY_CODEX_API_KEY in your shell profile."
-      );
-    }
+    // UserPromptSubmit has a 5s backstop and must never launch browser auth.
+    // SessionStart owns authentication.
+    exitWithContext(
+      "[SUPERMEMORY] Memory is installed but NOT active — authentication required.\n" +
+      "Run `npx codex-supermemory login`, start a new Codex task to authenticate, or set SUPERMEMORY_CODEX_API_KEY in your shell profile."
+    );
   }
 
   let payload: CodexHookPayload = {};
@@ -99,75 +98,66 @@ async function main() {
     query: query.slice(0, 100),
     tags,
     sessionId,
-    autoRecallEveryPrompt: CONFIG.autoRecallEveryPrompt,
+    recallMode: CONFIG.recallMode,
   });
 
-  const transcriptPath = resolveTranscriptPath(payload.transcript_path, sessionId);
-  const client = new SupermemoryClient();
-
-  if (CONFIG.captureEveryNTurns > 0) {
-    await captureEntries("recall", client, sessionId, transcriptPath, tags, {
-      requireMinEntries: 2,
-      requireMinTurns: CONFIG.captureEveryNTurns,
-    });
-  }
-
-  if (!CONFIG.autoRecallEveryPrompt) {
+  if (CONFIG.recallMode === "off") {
     exitWithContext("");
   }
 
-  try {
-    const [profileResult, projectSearchResult, janusResult] = await Promise.all([
-      client.getProfileWithSearch(tags.user, query),
-      client.searchMemories(query, tags.project),
-      client.queryJanus(query, "casey"),
-    ]);
+  if (CONFIG.recallMode === "advisory") {
+    exitWithContext(CONFIG.recallDirective);
+  }
 
-    const seen = getSeenFacts(sessionId);
-    const { text, newFacts } = formatCombinedContext(
-      profileResult,
-      CONFIG.maxMemories,
-      CONFIG.maxProfileItems,
-      projectSearchResult,
-      seen,
-      janusResult,
+  if (!shouldRecallPrompt(query)) exitWithContext("");
+
+  try {
+    const profileResult = await getHookProfileWithSearchMany(
+      tags.allReads,
+      prepareRecallQuery(query),
     );
 
+    if (!profileResult.success) {
+      exitWithContext("", "◪ supermemory · recall unavailable; continuing without recalled context");
+    }
+
+    const seen = getSeenFacts(sessionId);
+    const matches = profileResult.searchResults?.results ?? [];
+    const fresh = matches
+      .filter((item) => !seen.has(factKey(item.memory)))
+      .slice(0, Math.min(CONFIG.maxMemories, 5));
+    const repeats = matches.length - fresh.length;
+
     log("recall: done", {
-      contextLength: text.length,
-      newFactCount: newFacts.length,
+      matchCount: matches.length,
+      freshCount: fresh.length,
       seenCount: seen.size,
     });
 
-    const containerCatalog = getContainerCatalog();
-
-    if (newFacts.length > 0) {
-      addSeenFacts(sessionId, newFacts);
-      let additionalContext = `[SUPERMEMORY CONTEXT]\n${text}\n[END SUPERMEMORY CONTEXT]`;
-
-      if (containerCatalog) {
-        additionalContext += `\n\n[SUPERMEMORY CONTAINERS]\n${containerCatalog}\n[END SUPERMEMORY CONTAINERS]`;
-      }
-
+    if (fresh.length > 0) {
+      addSeenFacts(sessionId, fresh.map((item) => item.memory));
+      const additionalContext = formatRecall(fresh, tags.canonical);
+      const tokens = Math.round(additionalContext.length / 4);
+      const label = repeats > 0
+        ? `recalled ${fresh.length} new (${tokens} tok) · ${repeats} already in context`
+        : `recalled ${fresh.length} ${fresh.length === 1 ? "memory" : "memories"} (${tokens} tok)`;
       log("recall: emit context", {
         additionalContextLength: additionalContext.length,
       });
-      exitWithContext(additionalContext);
-    } else if (containerCatalog) {
-      const additionalContext = `[SUPERMEMORY CONTAINERS]\n${containerCatalog}\n[END SUPERMEMORY CONTAINERS]`;
-      log("recall: emit container catalog only", {
-        additionalContextLength: additionalContext.length,
-      });
-      exitWithContext(additionalContext);
-    } else {
-      exitWithContext("");
+      exitWithContext(additionalContext, `◪ supermemory · ${label}`);
     }
-  } catch (error) {
-    log("recall: error", { error: String(error) });
+
     exitWithContext("");
+  } catch (error) {
+    if (isHookExit(error)) throw error;
+    log("recall: error", { error: String(error) });
+    exitWithContext("", "◪ supermemory · recall unavailable; continuing without recalled context");
   }
 }
 
-main().catch(() => {
-  exitWithContext("");
-});
+main()
+  .catch((error) => {
+    if (isHookExit(error)) return;
+    exitWithContext("");
+  })
+  .catch(() => {});

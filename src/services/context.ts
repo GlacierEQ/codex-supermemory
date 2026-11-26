@@ -1,5 +1,9 @@
 import type { ProfileWithSearchResult, SearchResponse } from "./client.js";
-import { normalizeFact } from "./factCache.js";
+import { factKey } from "./factCache.js";
+import { boundedMemoryText, memoryText } from "./resultText.js";
+
+const ATTRIBUTION_GUIDANCE =
+  "Items marked ◪ were recalled from supermemory. Use them when relevant; if you mention the source, say \"from supermemory\".";
 
 interface ProfileShape {
   static?: string[];
@@ -76,12 +80,7 @@ export interface FormattedContext {
 }
 
 /**
- * Format context from combined profile+search result.
- * Accepts an optional separate project search result to merge project-scoped
- * memories alongside user-scoped ones from the profile API.
- *
- * Memories from both containers are interleaved by alternating picks so that
- * neither source is entirely crowded out when the total exceeds maxMemories.
+ * Format context from the unified project profile and its embedded search.
  *
  * Facts already seen in this session (passed via `seenFacts`) are skipped
  * to avoid wasting tokens on repeated context.
@@ -90,105 +89,90 @@ export function formatCombinedContext(
   result: ProfileWithSearchResult,
   maxMemories: number,
   maxProfileItems: number,
-  projectSearchResult?: SearchResponse,
   seenFacts: Set<string> = new Set(),
   janusResult?: SearchResponse,
 ): FormattedContext {
   const parts: string[] = [];
   const newFacts: string[] = [];
+  const currentFactKeys = new Set(seenFacts);
 
   // Collect profile items, filtering out already-seen facts
   if (result.success && result.profile) {
-    const items = [...(result.profile.static ?? []), ...(result.profile.dynamic ?? [])]
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !seenFacts.has(normalizeFact(s)))
-      .slice(0, maxProfileItems);
+    const takeFresh = (facts: string[]): string[] => {
+      if (maxProfileItems <= 0) return [];
+      const items: string[] = [];
+      for (const fact of facts) {
+        const item = fact.trim();
+        if (!item) continue;
+        const key = factKey(item);
+        if (currentFactKeys.has(key)) continue;
+        currentFactKeys.add(key);
+        items.push(item);
+        if (items.length >= maxProfileItems) break;
+      }
+      return items;
+    };
+    // Match Claude's profile budget: maxProfileItems applies independently to
+    // persistent and recent facts so one section cannot starve the other.
+    const items = [
+      ...takeFresh(result.profile.static ?? []),
+      ...takeFresh(result.profile.dynamic ?? []),
+    ];
     if (items.length > 0) {
       parts.push(
-        `[User Profile]\n${items.map((s, i) => `${i + 1}. ${s}`).join("\n")}`
+        `[Memory Profile]\n${items.map((s, i) => `${i + 1}. ◪ ${s}`).join("\n")}`
       );
       newFacts.push(...items);
     }
   }
 
-  // Collect memories from both user (profile API) and project (search API)
-  // containers. Deduplicate by id when available, falling back to content.
+  // Deduplicate embedded search results by id, falling back to content.
   const seenKeys = new Set<string>();
 
   function dedupKey(id: string | undefined, text: string): string {
-    if (id) return `id:${id}`;
-    return `content:${text.toLowerCase().trim()}`;
+    const normalized = text.toLowerCase().trim();
+    if (normalized) return `content:${normalized}`;
+    return id ? `id:${id}` : "";
   }
 
-  const userMemories: string[] = [];
+  const allMemories: Array<{ text: string; display: string }> = [];
   if (result.searchResults && result.searchResults.results.length > 0) {
     for (const r of result.searchResults.results) {
-      const text = r.memory || "";
-      if (!text || seenFacts.has(normalizeFact(text))) continue;
+      const text = memoryText(r);
+      const textKey = text ? factKey(text) : "";
+      if (!text || currentFactKeys.has(textKey)) continue;
       const key = dedupKey(r.id, text);
       if (key && !seenKeys.has(key)) {
         seenKeys.add(key);
-        userMemories.push(text);
+        currentFactKeys.add(textKey);
+        const labels = [r.title, r.filepath]
+          .filter((label): label is string => typeof label === "string" && label.trim().length > 0);
+        allMemories.push({
+          text,
+          display: labels.length > 0
+            ? `◪ [${labels.join(" — ")}] ${boundedMemoryText(r)}`
+            : `◪ ${boundedMemoryText(r)}`,
+        });
       }
-    }
-  }
-
-  const projectMemories: string[] = [];
-  if (projectSearchResult?.success && projectSearchResult.results && projectSearchResult.results.length > 0) {
-    for (const r of projectSearchResult.results) {
-      const text = r.memory ?? r.chunk ?? r.content ?? "";
-      if (!text || seenFacts.has(normalizeFact(text))) continue;
-      const key = dedupKey(r.id, text);
-      if (key && !seenKeys.has(key)) {
-        seenKeys.add(key);
-        projectMemories.push(text);
-      }
-    }
-  }
-
-  const janusMemories: string[] = [];
-  if (janusResult?.success && janusResult.results && janusResult.results.length > 0) {
-    for (const r of janusResult.results) {
-      const text = r.memory ?? r.chunk ?? r.content ?? "";
-      if (!text || seenFacts.has(normalizeFact(text))) continue;
-      const key = dedupKey(r.id, text);
-      if (key && !seenKeys.has(key)) {
-        seenKeys.add(key);
-        janusMemories.push(text);
-      }
-    }
-  }
-
-  // Interleave user, project, and Janus memories so neither source is dropped
-  // Alternate picks: user, project, Janus...
-  const allMemories: string[] = [];
-  let ui = 0;
-  let pi = 0;
-  let ji = 0;
-  while (allMemories.length < maxMemories && (ui < userMemories.length || pi < projectMemories.length || ji < janusMemories.length)) {
-    if (ui < userMemories.length) {
-      allMemories.push(userMemories[ui++]);
-    }
-    if (allMemories.length < maxMemories && pi < projectMemories.length) {
-      allMemories.push(projectMemories[pi++]);
-    }
-    if (allMemories.length < maxMemories && ji < janusMemories.length) {
-      allMemories.push(janusMemories[ji++]);
     }
   }
 
   if (allMemories.length > 0) {
-    const memories = allMemories
-      .map((m, i) => `${i + 1}. ${m}`)
+    const limitedMemories = allMemories.slice(0, maxMemories);
+    const memories = limitedMemories
+      .map((memory, i) => `${i + 1}. ${memory.display}`)
       .filter((m) => m.trim().length > 2)
       .join("\n");
     if (memories) {
       parts.push(`[Relevant Memories]\n${memories}`);
-      newFacts.push(...allMemories);
+      newFacts.push(...limitedMemories.map((memory) => memory.text));
     }
   }
 
-  return { text: parts.join("\n\n"), newFacts };
+  return {
+    text: parts.length > 0 ? `${ATTRIBUTION_GUIDANCE}\n\n${parts.join("\n\n")}` : "",
+    newFacts,
+  };
 }
 
 /**
@@ -206,14 +190,14 @@ export function formatContextForPrompt(
   if (profileResult.success) {
     const profileText = formatProfile(profileResult.profile, maxProfileItems);
     if (profileText) {
-      parts.push(`[User Profile]\n${profileText}`);
+      parts.push(`[Memory Profile]\n${profileText}`);
     }
   }
 
   if (searchResult.success && searchResult.results && searchResult.results.length > 0) {
     const memories = searchResult.results
       .slice(0, maxMemories)
-      .map((r, i) => `${i + 1}. ${r.memory ?? r.chunk ?? r.content ?? ""}`)
+      .map((r, i) => `${i + 1}. ${boundedMemoryText(r)}`)
       .filter((m) => m.trim().length > 2)
       .join("\n");
     if (memories) {
